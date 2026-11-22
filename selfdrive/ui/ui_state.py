@@ -51,6 +51,7 @@ class UIState:
         "managerState",
         "selfdriveState",
         "longitudinalPlan",
+        "liveMapDataSP",   # 地图限速（sunnypilot mapd 发布）
       ]
     )
 
