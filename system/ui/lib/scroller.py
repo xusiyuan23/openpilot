@@ -18,7 +18,7 @@ class LineSeparator(Widget):
 
   def _render(self, _):
     rl.draw_line(int(self._rect.x) + LINE_PADDING, int(self._rect.y),
-                 int(self._rect.x + self._rect.width) - LINE_PADDING * 2, int(self._rect.y),
+                 int(self._rect.x + self._rect.width) - LINE_PADDING, int(self._rect.y),
                  LINE_COLOR)
 
 
@@ -69,6 +69,9 @@ class Scroller(Widget):
       # Update item state
       item.set_position(x, y)
       item.set_parent_rect(self._rect)
+      # Skip drawing rows that are completely outside the viewport.
+      if y + item.rect.height < self._rect.y or y > self._rect.y + self._rect.height:
+        continue
       item.render()
 
     rl.end_scissor_mode()

@@ -479,3 +479,9 @@ if __name__ == "__main__":
   ocp = gen_long_ocp()
   AcadosOcpSolver.generate(ocp, json_file=JSON_FILE)
   # AcadosOcpSolver.build(ocp.code_export_directory, with_cython=True)
+
+def get_stopped_equivalence_factor(v_lead):
+  return (v_lead**2) / (2 * COMFORT_BRAKE) + 2.0 * np.maximum(0.0, 1.0 - np.asarray(v_lead) / 5.0)  # GAP2
+
+def get_stopped_equivalence_factor(v_lead):
+  return (v_lead**2) / (2 * COMFORT_BRAKE) + 3.0 * np.maximum(0.0, 1.0 - np.asarray(v_lead) / 5.0)  # GAP3

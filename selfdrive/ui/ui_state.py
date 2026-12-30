@@ -51,7 +51,11 @@ class UIState:
         "managerState",
         "selfdriveState",
         "longitudinalPlan",
-        "liveMapDataSP",   # 地图限速（sunnypilot mapd 发布）
+        "liveMapDataSP",
+        "carControl",
+        "carStateBP",
+        "navInstruction",
+        "navRoute",
       ]
     )
 
@@ -64,7 +68,14 @@ class UIState:
     self._started_prev: bool = False
 
     # Core state variables
-    self.is_metric: bool = self.params.get_bool("IsMetric")
+    self._is_metric = False
+    self._is_metric_manual = False
+    self._interactive_timeout: int | None = None
+    self._brightness_override: int = 0
+    try:
+      self._is_metric = bool(self.params.get_bool("IsMetric"))
+    except UnknownKeyName:
+      pass
     self.started: bool = False
     self.ignition: bool = False
     self.panda_type: log.PandaState.PandaType = log.PandaState.PandaType.unknown
@@ -72,6 +83,22 @@ class UIState:
     self.light_sensor: float = -1.0
 
     self._update_params()
+    self._start_param_sync()
+
+  # IsMetric is refreshed by a background thread (bp7.1: remove per-frame param
+  # sync). A manual assignment (tests / tooling) pins the value.
+  @property
+  def is_metric(self) -> bool:
+    return self._is_metric
+
+  @is_metric.setter
+  def is_metric(self, value: bool) -> None:
+    self._is_metric = bool(value)
+    self._is_metric_manual = True
+
+  def _start_param_sync(self) -> None:
+    self._param_thread = _ParamSyncThread(self, self.params)
+    self._param_thread.start()
 
   @property
   def engaged(self) -> bool:
@@ -139,14 +166,73 @@ class UIState:
       self._started_prev = self.started
 
   def _update_params(self) -> None:
+    # One-shot initial sync; ongoing refresh happens in _ParamSyncThread so the
+    # render loop never blocks on Params reads.
     try:
-      self.is_metric = self.params.get_bool("IsMetric")
+      self._is_metric = bool(self.params.get_bool("IsMetric"))
     except UnknownKeyName:
-      self.is_metric = False
+      self._is_metric = False
+    self._interactive_timeout = _read_interactive_timeout(self.params)
+    self._brightness_override = _read_brightness(self.params)
+
+
+def _read_brightness(params: Params) -> int:
+  """Manual screen brightness (0 = automatic ambient-light control)."""
+  try:
+    value = params.get("Brightness", encoding="utf-8")
+    if isinstance(value, bytes):
+      value = value.decode("utf-8", "replace")
+    if value in (None, ""):
+      return 0
+    return max(0, min(100, int(float(value))))
+  except Exception:
+    return 0
+
+
+def _read_interactive_timeout(params: Params) -> int:
+  try:
+    value = params.get("InteractivityTimeout", encoding="utf-8")
+    if isinstance(value, bytes):
+      value = value.decode("utf-8", "replace")
+    return max(0, int(float(value))) if value not in (None, "") else 0
+  except Exception:
+    return 0
+
+
+class _ParamSyncThread(threading.Thread):
+  """Refresh the handful of UI params the render loop needs (0.5 s cadence)."""
+
+  def __init__(self, state: 'UIState', params: Params, interval: float = 0.5):
+    super().__init__(name="bp-param-sync", daemon=True)
+    self._state = state
+    self._params = params
+    self._interval = interval
+    self._stop_event = threading.Event()
+
+  def stop(self) -> None:
+    self._stop_event.set()
+
+  def run(self) -> None:
+    while not self._stop_event.wait(self._interval):
+      try:
+        metric = bool(self._params.get_bool("IsMetric"))
+        if not self._state._is_metric_manual:
+          self._state._is_metric = metric
+      except Exception:
+        pass
+      try:
+        self._state._interactive_timeout = _read_interactive_timeout(self._params)
+      except Exception:
+        pass
+      try:
+        self._state._brightness_override = _read_brightness(self._params)
+      except Exception:
+        pass
 
 
 class Device:
   def __init__(self):
+    self._params = Params()
     self._ignition = False
     self._interaction_time: float = -1
     self._interactive_timeout_callbacks: list[Callable] = []
@@ -158,9 +244,19 @@ class Device:
     self._brightness_filter = FirstOrderFilter(BACKLIGHT_OFFROAD, 10.00, 1 / DEFAULT_FPS)
     self._brightness_thread: threading.Thread | None = None
 
+  def _custom_interactive_timeout(self) -> int:
+    # Value is refreshed by _ParamSyncThread; fall back to a direct read only
+    # before the first background refresh completes.
+    cached = getattr(ui_state, "_interactive_timeout", None)
+    if cached is not None:
+      return cached
+    return _read_interactive_timeout(self._params)
+
   def reset_interactive_timeout(self, timeout: int = -1) -> None:
     if timeout == -1:
-      timeout = 10 if ui_state.ignition else 30
+      timeout = self._custom_interactive_timeout()
+      if timeout <= 0:
+        timeout = 10 if ui_state.ignition else 30
     self._interaction_time = time.monotonic() + timeout
 
   def add_interactive_timeout_callback(self, callback: Callable):
@@ -180,8 +276,11 @@ class Device:
 
   def _update_brightness(self):
     clipped_brightness = self._offroad_brightness
+    manual_brightness = getattr(ui_state, "_brightness_override", 0)
 
-    if ui_state.started and ui_state.light_sensor >= 0:
+    if manual_brightness > 0:
+      clipped_brightness = float(np.clip(manual_brightness, 10, 100))
+    elif ui_state.started and ui_state.light_sensor >= 0:
       clipped_brightness = ui_state.light_sensor
 
       # CIE 1931 - https://www.photonstophotos.net/GeneralTopics/Exposure/Psychometric_Lightness_and_Gamma.htm
@@ -224,6 +323,8 @@ class Device:
       self._awake = on
       cloudlog.debug(f"setting display power {int(on)}")
       HARDWARE.set_display_power(on)
+      if hasattr(gui_app, 'set_should_render'):
+        gui_app.set_should_render(on)  # BP71OPT:UIAwakeHook
 
 
 # Global instance

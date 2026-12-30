@@ -22,6 +22,10 @@ from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
 from openpilot.selfdrive.car.car_specific import MockCarState
 from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_capnp
+from openpilot.selfdrive.car.nav_speed_limit import (
+  NavSpeedLimitController, effective_v_cruise_kph, parse_nav_speed_limit_ms,
+  read_auto_speed_limit_enabled,
+)
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
@@ -72,7 +76,8 @@ class Car:
 
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
-    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'modelV2'] + ['carControlSP'])
+    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'modelV2', 'navInstruction',
+                                   'liveMapDataSP'] + ['carControlSP'])
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'liveTracks'] + ['carStateBP', 'carParamsSP', 'carStateSP'])
 
     self.can_rcv_cum_timeout_counter = 0
@@ -179,6 +184,10 @@ class Car:
 
     self.mock_carstate = MockCarState()
     self.v_cruise_helper = VCruiseHelper(self.CP)
+    # Navigation / map speed-limit -> maximum set speed (see nav_speed_limit.py)
+    self._nav_speed_limit = NavSpeedLimitController()
+    self._nav_auto_speed_enabled = read_auto_speed_limit_enabled(self.params)
+    self.nav_speed_limit_kph = 0.0
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.experimental_mode = self.params.get_bool("ExperimentalMode")
@@ -220,9 +229,49 @@ class Car:
       # Use CarState w/ buttons from the step selfdrived enables on
       self.v_cruise_helper.initialize_v_cruise(self.CS_prev, self.experimental_mode, self.dynamic_experimental_control)
 
+    # Navigation / map speed limit cap: navd writes AMap's current step limit
+    # into navInstruction.speedLimit (m/s); when AMap has no limit for this
+    # step fall back to mapd's liveMapDataSP.speedLimit. Without any map limit
+    # the user's / PCM set speed stays authoritative.
+    raw_map_limit_kph = 0.0
+    try:
+      nav_alive = bool(self.sm.alive['navInstruction']) and bool(self.sm.valid['navInstruction'])
+      if nav_alive:
+        nav_msg = self.sm['navInstruction']
+        nav_primary = str(getattr(nav_msg, 'maneuverPrimaryText', '') or '')
+        nav_remaining = float(getattr(nav_msg, 'distanceRemaining', 0.0) or 0.0)
+        # navd publishes an empty instruction when routing is inactive/arrived.
+        if nav_primary and nav_remaining > 0.0:
+          nav_ms = parse_nav_speed_limit_ms(getattr(nav_msg, 'speedLimit', 0.0))
+          if nav_ms > 0.0:
+            raw_map_limit_kph = nav_ms * 3.6
+          else:
+            try:
+              if bool(self.sm.alive['liveMapDataSP']) and bool(self.sm.valid['liveMapDataSP']):
+                mapd = self.sm['liveMapDataSP']
+                if bool(getattr(mapd, 'speedLimitValid', False)):
+                  mapd_ms = parse_nav_speed_limit_ms(getattr(mapd, 'speedLimit', 0.0))
+                  if mapd_ms > 0.0:
+                    raw_map_limit_kph = mapd_ms * 3.6
+            except Exception:
+              pass
+    except Exception:
+      raw_map_limit_kph = 0.0
+
+    limit_kph = self._nav_speed_limit.update(raw_map_limit_kph, time.monotonic())
+    self.nav_speed_limit_kph = limit_kph
+    base_kph = float(self.v_cruise_helper.v_cruise_kph)
+    eff_kph = effective_v_cruise_kph(base_kph, limit_kph, self._nav_auto_speed_enabled,
+                                     bool(self.CP.openpilotLongitudinalControl))
+
     # TODO: mirror the carState.cruiseState struct?
-    CS.vCruise = float(self.v_cruise_helper.v_cruise_kph)
-    CS.vCruiseCluster = float(self.v_cruise_helper.v_cruise_cluster_kph)
+    CS.vCruise = float(eff_kph)
+    if eff_kph != base_kph:
+      # Show the map-capped maximum in the HUD/cluster while navigation runs;
+      # the PCM's own set speed (cruiseState.speed) stays untouched.
+      CS.vCruiseCluster = float(eff_kph)
+    else:
+      CS.vCruiseCluster = float(self.v_cruise_helper.v_cruise_cluster_kph)
 
     return CS, CS_SP, RD
 
@@ -313,6 +362,7 @@ class Car:
       # sunnypilot
       self.dynamic_experimental_control = self.params.get_bool("DynamicExperimentalControl")
       self.v_cruise_helper.read_custom_set_speed_params()
+      self._nav_auto_speed_enabled = read_auto_speed_limit_enabled(self.params)
 
       time.sleep(0.1)
 

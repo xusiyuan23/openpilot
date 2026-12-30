@@ -9,6 +9,7 @@ from openpilot.common.params import Params
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.wrap_text import wrap_text
 from openpilot.system.ui.lib.text_measure import measure_text_cached
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 
 class PairingDialog:
@@ -76,19 +77,18 @@ class PairingDialog:
 
     mouse_pos = rl.get_mouse_position()
     is_hover = rl.check_collision_point_rec(mouse_pos, close_rect)
-    is_pressed = rl.is_mouse_button_down(rl.MouseButton.MOUSE_BUTTON_LEFT)
-    is_released = rl.is_mouse_button_released(rl.MouseButton.MOUSE_BUTTON_LEFT)
+    is_pressed = any(ev.left_down for ev in gui_app.mouse_events) or rl.is_mouse_button_down(rl.MouseButton.MOUSE_BUTTON_LEFT)
 
     color = rl.Color(180, 180, 180, 150) if (is_hover and is_pressed) else rl.WHITE
     rl.draw_texture(close_icon, int(content_rect.x), int(y), color)
 
-    if (is_hover and is_released) or rl.is_key_pressed(rl.KeyboardKey.KEY_ESCAPE):
+    if gui_app.clicked_in(close_rect) or rl.is_key_pressed(rl.KeyboardKey.KEY_ESCAPE):
       return 1
 
     y += close_size + 40
 
     # Title
-    title = "Pair your device to your comma account"
+    title = tr("Pair your device to your comma account")
     title_font = gui_app.font(FontWeight.NORMAL)
     left_width = int(content_rect.width * 0.5 - 15)
 
@@ -113,9 +113,9 @@ class PairingDialog:
 
   def _render_instructions(self, rect: rl.Rectangle) -> None:
     instructions = [
-      "Go to https://connect.comma.ai on your phone",
-      "Click \"add new device\" and scan the QR code on the right",
-      "Bookmark connect.comma.ai to your home screen to use it like an app",
+      tr("Go to https://connect.comma.ai on your phone"),
+      tr("Click \"add new device\" and scan the QR code on the right"),
+      tr("Bookmark connect.comma.ai to your home screen to use it like an app"),
     ]
 
     font = gui_app.font(FontWeight.BOLD)

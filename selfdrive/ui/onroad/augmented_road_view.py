@@ -6,9 +6,13 @@ from msgq.visionipc import VisionStreamType
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus, UI_BORDER_SIZE
 from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.onroad.driver_state import DriverStateRenderer
-from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
+from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer, use_new_hud
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
+from openpilot.selfdrive.ui.onroad.overlays import RoadOverlays
+from openpilot.selfdrive.ui.onroad.torque_bar import TorqueBar
+from openpilot.selfdrive.ui.onroad.bp_gauges import BPGauges
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
+from openpilot.bluepilot.ui.lib.ui_debug_logger import bp_ui_log
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
@@ -48,6 +52,11 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer = HudRenderer()
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
+    self._overlays = RoadOverlays()
+    self._torque_bar = TorqueBar()
+    self._bp_gauges = BPGauges()
+    self._wide_cam_pref = False
+    self._wide_cam_ts = 0.0
 
     # Callbacks
     self._click_callback: Callable | None = None
@@ -59,6 +68,7 @@ class AugmentedRoadView(CameraView):
     # Only render when system is started to avoid invalid data access
     if not ui_state.started:
       return
+    bp_ui_log.tick()
 
     self._switch_stream_if_needed(ui_state.sm)
 
@@ -76,8 +86,19 @@ class AugmentedRoadView(CameraView):
     # Draw colored border based on driving state
     self._draw_border(rect)
 
+    # bp-7.1: reserve a left strip for the confidence ball so it never overlaps
+    # the MAX box / speed cluster / left-column timers.
+    ball_offset = self._overlays.ball_offset()
+    ui_rect = rl.Rectangle(
+      self._content_rect.x + ball_offset,
+      self._content_rect.y,
+      self._content_rect.width - ball_offset,
+      self._content_rect.height,
+    )
+
     # Enable scissor mode to clip all rendering within content rectangle boundaries
     # This creates a rendering viewport that prevents graphics from drawing outside the border
+    self._hud_renderer.prepare_static(ui_rect)  # BP71OPT:HudStaticCache
     rl.begin_scissor_mode(
       int(self._content_rect.x),
       int(self._content_rect.y),
@@ -88,11 +109,19 @@ class AugmentedRoadView(CameraView):
     # Render the base camera view
     super()._render(rect)
 
+    # Blindspot edge glow sits above the camera but below the road model / HUD
+    self._overlays.render_edges(self._content_rect, 1.0 / max(1, rl.get_fps() or 20))
+
     # Draw all UI overlays
-    self.model_renderer.render(self._content_rect)
-    self._hud_renderer.render(self._content_rect)
-    if not self.alert_renderer.render(self._content_rect):
-      self.driver_state_renderer.render(self._content_rect)
+    self.model_renderer.render(ui_rect)
+    self._torque_bar.update()
+    self._torque_bar.render(ui_rect)
+    self._hud_renderer.render(ui_rect)
+    new_hud = use_new_hud()
+    self._overlays.render(ui_rect, new_hud=new_hud, ball_rect=self._content_rect)
+    self._bp_gauges.render(ui_rect, new_hud=new_hud)
+    if not self.alert_renderer.render(ui_rect):
+      self.driver_state_renderer.render(ui_rect)
 
     # Custom UI extension point - add custom overlays here
     # Use self._content_rect for positioning within camera bounds
@@ -110,8 +139,21 @@ class AugmentedRoadView(CameraView):
     border_color = BORDER_COLORS.get(ui_state.status, BORDER_COLORS[UIStatus.DISENGAGED])
     rl.draw_rectangle_lines_ex(rect, UI_BORDER_SIZE, border_color)
 
+  def _refresh_wide_cam_pref(self) -> None:
+    import time
+    now = time.monotonic()
+    if now - self._wide_cam_ts < 1.0:
+      return
+    self._wide_cam_ts = now
+    try:
+      from openpilot.common.params import Params
+      self._wide_cam_pref = Params().get_bool("ShowWideCameraAtLowSpeed", False)
+    except Exception:
+      self._wide_cam_pref = False
+
   def _switch_stream_if_needed(self, sm):
-    if sm['selfdriveState'].experimentalMode and WIDE_CAM in self.available_streams:
+    self._refresh_wide_cam_pref()
+    if (sm['selfdriveState'].experimentalMode or self._wide_cam_pref) and WIDE_CAM in self.available_streams:
       v_ego = sm['carState'].vEgo
       if v_ego < WIDE_CAM_MAX_SPEED:
         target = WIDE_CAM

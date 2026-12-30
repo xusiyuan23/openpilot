@@ -19,6 +19,7 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.widget import DialogResult
 from openpilot.system.ui.widgets.confirm_dialog import alert_dialog
 from openpilot.system.ui.widgets.keyboard import Keyboard
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 
 class SshKeyActionState(Enum):
@@ -70,7 +71,7 @@ class SshKeyAction(ItemAction):
       rl.Rectangle(
         rect.x + rect.width - BUTTON_WIDTH, rect.y + (rect.height - BUTTON_HEIGHT) / 2, BUTTON_WIDTH, BUTTON_HEIGHT
       ),
-      self._state.value,
+      tr(self._state.value),
       is_enabled=self._state != SshKeyActionState.LOADING,
       border_radius=BUTTON_BORDER_RADIUS,
       font_size=BUTTON_FONT_SIZE,
@@ -117,12 +118,12 @@ class SshKeyAction(ItemAction):
       self._username = username
 
     except requests.exceptions.Timeout:
-      self._error_message = "Request timed out"
+      self._error_message = tr("Request timed out")
       self._state = SshKeyActionState.ADD
     except Exception:
-      self._error_message = f"No SSH keys found for user '{username}'"
+      self._error_message = tr("No SSH keys found for user '{username}'").format(username=username)
       self._state = SshKeyActionState.ADD
 
 
 def ssh_key_item(title: str, description: str):
-  return ListItem(title=title, description=description, action_item=SshKeyAction())
+  return ListItem(title=tr(title), description=tr(description), action_item=SshKeyAction())

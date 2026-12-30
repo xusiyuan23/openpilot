@@ -7,6 +7,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.widget import Widget
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 SIDEBAR_WIDTH = 300
 METRIC_HEIGHT = 126
@@ -116,7 +117,7 @@ class Sidebar(Widget):
     if thermal_status == ThermalStatus.green:
       self._temp_status.update("TEMP", "GOOD", Colors.GOOD)
     elif thermal_status == ThermalStatus.yellow:
-      self._temp_status.update("TEMP", "OK", Colors.WARNING)
+      self._temp_status.update("TEMP", "CAUTION", Colors.WARNING)
     else:
       self._temp_status.update("TEMP", "HIGH", Colors.DANGER)
 
@@ -145,7 +146,7 @@ class Sidebar(Widget):
 
   def _draw_buttons(self, rect: rl.Rectangle):
     mouse_pos = rl.get_mouse_position()
-    mouse_down = self._is_pressed and rl.is_mouse_button_down(rl.MouseButton.MOUSE_BUTTON_LEFT)
+    mouse_down = self._is_pressed
 
     # Settings button
     settings_down = mouse_down and rl.check_collision_point_rec(mouse_pos, SETTINGS_BTN)
@@ -175,7 +176,7 @@ class Sidebar(Widget):
     # Network type text
     text_y = rect.y + 247
     text_pos = rl.Vector2(rect.x + 58, text_y)
-    rl.draw_text_ex(self._font_regular, self._net_type, text_pos, 35, 0, Colors.WHITE)
+    rl.draw_text_ex(self._font_regular, tr(self._net_type), text_pos, 35, 0, Colors.WHITE)
 
   def _draw_metrics(self, rect: rl.Rectangle):
     metrics = [(self._temp_status, 338), (self._panda_status, 496), (self._connect_status, 654)]
@@ -185,17 +186,16 @@ class Sidebar(Widget):
 
   def _draw_metric(self, rect: rl.Rectangle, metric: MetricData, y: float):
     metric_rect = rl.Rectangle(rect.x + METRIC_MARGIN, y, METRIC_WIDTH, METRIC_HEIGHT)
-    # Draw colored left edge (clipped rounded rectangle)
-    edge_rect = rl.Rectangle(metric_rect.x + 4, metric_rect.y + 4, 100, 118)
-    rl.begin_scissor_mode(int(metric_rect.x + 4), int(metric_rect.y), 18, int(metric_rect.height))
-    rl.draw_rectangle_rounded(edge_rect, 0.18, 10, metric.color)
-    rl.end_scissor_mode()
+    # Draw colored left edge as a rounded bar (avoids a scissor state change,
+    # which forces an extra render-batch flush on every frame).
+    edge_rect = rl.Rectangle(metric_rect.x + 4, metric_rect.y + 6, 18, metric_rect.height - 12)
+    rl.draw_rectangle_rounded(edge_rect, 0.5, 8, metric.color)
 
     # Draw border
     rl.draw_rectangle_rounded_lines_ex(metric_rect, 0.15, 10, 2, Colors.METRIC_BORDER)
 
     # Draw text
-    text = f"{metric.label}\n{metric.value}"
+    text = f"{tr(metric.label)}\n{tr(metric.value)}"
     text_size = measure_text_cached(self._font_bold, text, 35)
     text_pos = rl.Vector2(
       metric_rect.x + 22 + (metric_rect.width - 22 - text_size.x) / 2,

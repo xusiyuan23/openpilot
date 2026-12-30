@@ -62,6 +62,7 @@ class Widget(abc.ABC):
     self._update_state()
 
     if not self.is_visible:
+      self._is_pressed = False
       return None
 
     ret = self._render(self._rect)

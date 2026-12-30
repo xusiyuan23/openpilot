@@ -99,6 +99,9 @@ class CarController(CarControllerBase):
     # Variables to initialize (these get updated every scan as part of the control code)
     self.precision_type = 1  # precise or comfort
     self.human_turn = False  # have we detected a human override in a turn
+    self.human_turn_hold_frames = 0  # brief zero-torque hold after a human turn to avoid EPAS windup/snap-back
+    self.human_turn_angle_deg = 10.0  # updated from UI: steering angle threshold for a manual turn
+    self.human_turn_hold_frames_cfg = 10  # updated from UI: frames to hold zero output after release (20 Hz)
     self.enable_lane_positioning = False # Updated from UI: enable Advanced Lane Positioning
     self.enable_high_curvature_mode = False # Updated from UI: enable High Curvature Mode
     self.custom_profile = 0 # updated from UI
@@ -481,12 +484,6 @@ class CarController(CarControllerBase):
         if self.lane_change:
           desired_curvature_rate = 0.0
 
-        # Determine if a human is making a turn and trap the value
-        if steeringPressed and abs(steeringAngleDeg_PV) > 45:
-          self.human_turn = True
-        else:
-          self.human_turn = False
-
         # get path offset from model.position.y
         path_offset_position = interp(self.path_offset_lookup_time, ModelConstants.T_IDXS, self.model.position.y)
 
@@ -602,15 +599,22 @@ class CarController(CarControllerBase):
         # if path_offset and path_angle disagree, it can result in a very uncomortable ride, since path_angle is so strong, zero out path_offset signal before it is sent over canbus
         path_offset = 0.0
 
-        # Determine if a human is making a turn and trap the value
-        # if a human turn is active, reset steering to prevent windup
-        if steeringPressed and abs(steeringAngleDeg_PV) > 45:
+        # Determine if a human is making a turn and trap the value.
+        # Threshold and hold length come from the UI (defaults: 10 deg, 10 frames = 0.5 s at 20 Hz).
+        turn_angle_deg = float(getattr(self, "human_turn_angle_deg", 10.0))
+        hold_frames_cfg = max(0, int(round(float(getattr(self, "human_turn_hold_frames_cfg", 10)))))
+        if steeringPressed and abs(steeringAngleDeg_PV) > turn_angle_deg:
           self.human_turn = True
+          self.human_turn_hold_frames = hold_frames_cfg
         else:
           self.human_turn = False
 
         # Determine when to reset steering
-        if ((self.human_turn) and self.enable_human_turn_detection) or (CS.out.vEgoRaw < 0.1):
+        if self.enable_human_turn_detection and (self.human_turn or self.human_turn_hold_frames > 0):
+          reset_steering = 1
+          if not self.human_turn and self.human_turn_hold_frames > 0:
+            self.human_turn_hold_frames -= 1
+        elif CS.out.vEgoRaw < 0.1:
           reset_steering = 1
         else:
           reset_steering = 0
@@ -632,6 +636,7 @@ class CarController(CarControllerBase):
         desired_curvature_rate = 0.0
         path_offset = 0.0
         path_angle = 0.0
+        self.human_turn_hold_frames = 0
         self.path_angle_deque.clear()
         self.HC_PID_controller.reset()
         self.LC_PID_controller.reset()

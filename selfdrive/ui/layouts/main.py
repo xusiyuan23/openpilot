@@ -4,9 +4,11 @@ import cereal.messaging as messaging
 from openpilot.selfdrive.ui.layouts.sidebar import Sidebar, SIDEBAR_WIDTH
 from openpilot.selfdrive.ui.layouts.home import HomeLayout
 from openpilot.selfdrive.ui.layouts.settings.settings import SettingsLayout, PanelType
+from openpilot.selfdrive.ui.layouts.settings.trip_stats import trip_tracker
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.onroad.augmented_road_view import AugmentedRoadView
 from openpilot.system.ui.lib.widget import Widget
+from openpilot.system.ui.lib.application import gui_app  # BP71OPT:MainTopOnly
 
 
 class MainState(IntEnum):
@@ -35,13 +37,13 @@ class MainLayout(Widget):
     self._setup_callbacks()
 
   def _render(self, _):
+    trip_tracker.update()
     self._handle_onroad_transition()
     self._render_main_content()
 
   def _setup_callbacks(self):
     self._sidebar.set_callbacks(on_settings=self._on_settings_clicked,
                                 on_flag=self._on_flag_clicked)
-    self._layouts[MainState.HOME]._setup_widget.set_open_settings_callback(lambda: self.open_settings(PanelType.FIREHOSE))
     self._layouts[MainState.SETTINGS].set_callbacks(on_close=self._set_mode_for_state)
     self._layouts[MainState.ONROAD].set_callbacks(on_click=self._on_onroad_clicked)
     device.add_interactive_timeout_callback(self._set_mode_for_state)
@@ -50,7 +52,7 @@ class MainLayout(Widget):
     self._sidebar_rect = rl.Rectangle(self._rect.x, self._rect.y, SIDEBAR_WIDTH, self._rect.height)
 
     x_offset = SIDEBAR_WIDTH if self._sidebar.is_visible else 0
-    self._content_rect = rl.Rectangle(self._rect.y + x_offset, self._rect.y, self._rect.width - x_offset, self._rect.height)
+    self._content_rect = rl.Rectangle(self._rect.x + x_offset, self._rect.y, self._rect.width - x_offset, self._rect.height)
 
   def _handle_onroad_transition(self):
     if ui_state.started != self._prev_onroad:
@@ -68,10 +70,18 @@ class MainLayout(Widget):
       self._current_mode = MainState.HOME
       self._sidebar.set_visible(True)
 
+    # BP71OPT:MainTopOnly 离开设置页恢复主布局
+    if hasattr(gui_app, 'clear_top_widget') and self._current_mode != MainState.SETTINGS:
+      gui_app.clear_top_widget()
+
   def open_settings(self, panel_type: PanelType):
     self._layouts[MainState.SETTINGS].set_current_panel(panel_type)
     self._current_mode = MainState.SETTINGS
     self._sidebar.set_visible(False)
+
+    # BP71OPT:MainTopOnly 设置页为顶层页，跳过 MainLayout 底层绘制
+    if hasattr(gui_app, 'set_top_widget'):
+      gui_app.set_top_widget(self._layouts[MainState.SETTINGS])
 
   def _on_settings_clicked(self):
     self.open_settings(PanelType.DEVICE)
@@ -85,6 +95,11 @@ class MainLayout(Widget):
     self._sidebar.set_visible(not self._sidebar.is_visible)
 
   def _render_main_content(self):
+    # BP71OPT:MainTopOnly skip the home layout and sidebar while a top widget is active
+    if self._current_mode == MainState.SETTINGS and getattr(gui_app, '_top_widget', None) is not None:
+      gui_app._top_widget.render(self._rect)
+      return
+
     # Render sidebar
     if self._sidebar.is_visible:
       self._sidebar.render(self._sidebar_rect)

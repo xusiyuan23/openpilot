@@ -78,6 +78,22 @@ class WifiManagerCallbacks:
   connection_failed: Callable[[str, str], None] | None = None  # Added for error feedback
 
 
+def _decode_ssid(raw) -> str:
+  """Decode an 802.11 SSID (bytes) as UTF-8, falling back to latin-1."""
+  if not raw:
+    return ""
+  if isinstance(raw, str):
+    return raw
+  try:
+    data = bytes(raw)
+  except (TypeError, ValueError):
+    return str(raw)
+  try:
+    return data.decode("utf-8")
+  except UnicodeDecodeError:
+    return data.decode("latin-1", errors="replace")
+
+
 class WifiManager:
   def __init__(self, callbacks):
     self.callbacks: WifiManagerCallbacks = callbacks
@@ -411,6 +427,128 @@ class WifiManager:
     except Exception:
       return False
 
+  async def set_tethering_active(self, active: bool) -> bool:
+    """Enable or disable the Wi-Fi hotspot connection."""
+    try:
+      hotspot_path = self.saved_connections.get(self._tethering_ssid)
+      if not hotspot_path:
+        await self.add_tethering_connection(self._tethering_ssid, DEFAULT_TETHERING_PASSWORD)
+        self.saved_connections = await self._get_saved_connections()
+        hotspot_path = self.saved_connections.get(self._tethering_ssid)
+      if not hotspot_path:
+        return False
+
+      nm_iface = await self._get_interface(NM, NM_PATH, NM_IFACE)
+      if active:
+        await nm_iface.call_activate_connection(hotspot_path, self.device_path, "/")
+        return True
+
+      active_connections = await nm_iface.get_active_connections()
+      for conn_path in active_connections:
+        props_iface = await self._get_interface(NM, conn_path, NM_PROPERTIES_IFACE)
+        conn_id_path = await props_iface.call_get('org.freedesktop.NetworkManager.Connection.Active', 'Connection')
+        if conn_id_path.value == hotspot_path:
+          await nm_iface.call_deactivate_connection(conn_path)
+          break
+      return True
+    except Exception as e:
+      cloudlog.error(f"Failed to set tethering active={active}: {e}")
+      return False
+
+  async def get_ipv4_address(self) -> str:
+    """Get the current IPv4 address of the Wi-Fi device."""
+    try:
+      if self.device_proxy is not None:
+        props_iface = self.device_proxy.get_interface(NM_PROPERTIES_IFACE)
+        ip4_path = await props_iface.call_get(NM_DEVICE_IFACE, 'Ip4Config')
+        if ip4_path.value and ip4_path.value != '/':
+          ip_props = await self._get_interface(NM, ip4_path.value, NM_PROPERTIES_IFACE)
+          addr_data = await ip_props.call_get('org.freedesktop.NetworkManager.IP4Config', 'AddressData')
+          for entry in addr_data.value:
+            address = entry.get('address')
+            if address is not None:
+              return str(address.value)
+
+      nm_iface = await self._get_interface(NM, NM_PATH, NM_IFACE)
+      for conn_path in await nm_iface.get_active_connections():
+        props_iface = await self._get_interface(NM, conn_path, NM_PROPERTIES_IFACE)
+        ip4_path = await props_iface.call_get('org.freedesktop.NetworkManager.Connection.Active', 'Ip4Config')
+        if ip4_path.value and ip4_path.value != '/':
+          ip_props = await self._get_interface(NM, ip4_path.value, NM_PROPERTIES_IFACE)
+          addr_data = await ip_props.call_get('org.freedesktop.NetworkManager.IP4Config', 'AddressData')
+          for entry in addr_data.value:
+            address = entry.get('address')
+            if address is not None:
+              return str(address.value)
+      return ""
+    except Exception as e:
+      cloudlog.error(f"Failed to get IPv4 address: {e}")
+      return ""
+
+  async def _get_active_wifi_connection_path(self) -> str | None:
+    try:
+      nm_iface = await self._get_interface(NM, NM_PATH, NM_IFACE)
+      tethering_path = self.saved_connections.get(self._tethering_ssid)
+      for conn_path in await nm_iface.get_active_connections():
+        props_iface = await self._get_interface(NM, conn_path, NM_PROPERTIES_IFACE)
+        conn_prop = await props_iface.call_get('org.freedesktop.NetworkManager.Connection.Active', 'Connection')
+        type_prop = await props_iface.call_get('org.freedesktop.NetworkManager.Connection.Active', 'Type')
+        if type_prop.value == '802-11-wireless' and conn_prop.value != tethering_path:
+          return conn_prop.value
+      return None
+    except Exception as e:
+      cloudlog.error(f"Failed to find active Wi-Fi connection: {e}")
+      return None
+
+  async def get_current_network_metered(self) -> str:
+    """Return the metered setting of the active Wi-Fi network: default/metered/unmetered."""
+    try:
+      conn_path = await self._get_active_wifi_connection_path()
+      if not conn_path:
+        return "default"
+      settings = await self._get_connection_settings(conn_path)
+      metered = settings.get('ipv4', {}).get('metered')
+      value = int(metered.value) if metered is not None else -1
+      if value in (1, 3):
+        return "metered"
+      if value in (2, 4):
+        return "unmetered"
+      return "default"
+    except Exception as e:
+      cloudlog.error(f"Failed to get metered setting: {e}")
+      return "default"
+
+  async def set_current_network_metered(self, metered: str) -> bool:
+    """Update the metered setting of the active Wi-Fi network."""
+    try:
+      conn_path = await self._get_active_wifi_connection_path()
+      if not conn_path:
+        return False
+      settings = await self._get_connection_settings(conn_path)
+      ipv4 = settings.setdefault('ipv4', {})
+      conn_iface = await self._get_interface(NM, conn_path, NM_CONNECTION_IFACE)
+      for value in self._metered_values(metered):
+        ipv4['metered'] = Variant('i', value)
+        settings['ipv4'] = ipv4
+        try:
+          await conn_iface.call_update(settings)
+          return True
+        except DBusError:
+          continue
+      return False
+    except Exception as e:
+      cloudlog.error(f"Failed to set metered setting: {e}")
+      return False
+
+  @staticmethod
+  def _metered_values(metered: str) -> tuple[int, ...]:
+    # NetworkManager: 1 = metered, 2 = not metered, -1/0 = use default
+    if metered == "metered":
+      return (1,)
+    if metered == "unmetered":
+      return (2,)
+    return (-1, 0)
+
   async def _periodic_scan(self):
     while self.running:
       try:
@@ -504,7 +642,7 @@ class WifiManager:
   def _extract_ssid(self, settings: dict) -> str | None:
     """Extract SSID from connection settings."""
     ssid_variant = settings.get('802-11-wireless', {}).get('ssid', Variant('ay', b'')).value
-    return ''.join(chr(b) for b in ssid_variant) if ssid_variant else None
+    return _decode_ssid(ssid_variant) or None
 
   async def _add_match_rule(self, rule):
     """Add a match rule on the bus."""
@@ -529,14 +667,17 @@ class WifiManager:
     access_points = await wifi_iface.get_access_points()
     self.active_ap_path = await self.get_active_access_point()
     network_dict = {}
+    active_ssid: str | None = None
     for ap_path in access_points:
       try:
         props_iface = await self._get_interface(NM, ap_path, NM_PROPERTIES_IFACE)
         properties = await props_iface.call_get_all('org.freedesktop.NetworkManager.AccessPoint')
-        ssid_variant = properties['Ssid'].value
-        ssid = ''.join(chr(byte) for byte in ssid_variant)
+        ssid = _decode_ssid(properties['Ssid'].value)
         if not ssid:
           continue
+
+        if ap_path == self.active_ap_path:
+          active_ssid = ssid
 
         bssid = properties.get('HwAddress', Variant('s', '')).value
         strength = properties['Strength'].value
@@ -551,7 +692,7 @@ class WifiManager:
             security_type=self._get_security_type(flags, wpa_flags, rsn_flags),
             path=ap_path,
             bssid=bssid,
-            is_connected=self.active_ap_path == ap_path and self._current_connection_ssid != ssid,
+            is_connected=False,
             is_saved=ssid in self.saved_connections
           )
 
@@ -559,6 +700,11 @@ class WifiManager:
         cloudlog.error(f"Error fetching networks: {e}")
       except Exception as e:
         cloudlog.error({e})
+
+    # Mark the connected network by SSID: the active access point may be a
+    # different BSSID than the strongest AP kept for that SSID.
+    for network in network_dict.values():
+      network.is_connected = active_ssid is not None and network.ssid == active_ssid
 
     self.networks = sorted(
       network_dict.values(),
@@ -696,6 +842,40 @@ class WifiManagerWrapper:
       return
     self._run_coroutine(self._manager.connect_to_network(ssid, password, bssid, is_hidden))
 
+  def is_tethering_active(self) -> bool:
+    """Check if the Wi-Fi hotspot is active."""
+    return self._run_coroutine_blocking(lambda manager: manager.is_tethering_active(), default=False)
+
+  def set_tethering_active(self, active: bool):
+    """Enable or disable the Wi-Fi hotspot."""
+    if not self._manager:
+      return
+    self._run_coroutine(self._manager.set_tethering_active(active))
+
+  def get_tethering_password(self) -> str:
+    """Get the Wi-Fi hotspot password."""
+    return self._run_coroutine_blocking(lambda manager: manager.get_tethering_password(), default="")
+
+  def set_tethering_password(self, password: str):
+    """Set the Wi-Fi hotspot password."""
+    if not self._manager:
+      return
+    self._run_coroutine(self._manager.set_tethering_password(password))
+
+  def get_ipv4_address(self) -> str:
+    """Get the current IPv4 address."""
+    return self._run_coroutine_blocking(lambda manager: manager.get_ipv4_address(), default="")
+
+  def get_current_network_metered(self) -> str:
+    """Get the metered setting of the current Wi-Fi network."""
+    return self._run_coroutine_blocking(lambda manager: manager.get_current_network_metered(), default="default")
+
+  def set_current_network_metered(self, metered: str):
+    """Set the metered setting of the current Wi-Fi network."""
+    if not self._manager:
+      return
+    self._run_coroutine(self._manager.set_current_network_metered(metered))
+
   def _run_coroutine(self, coro):
     """Run a coroutine in the async thread."""
     if not self._running or not self._loop:
@@ -720,4 +900,15 @@ class WifiManagerWrapper:
       return future.result(timeout=1.0)
     except Exception as e:
       cloudlog.error(f"WifiManagerWrapper property access failed: {e}")
+      return default
+
+  def _run_coroutine_blocking(self, coro_fn: Callable[[WifiManager], object], default: T, timeout: float = 1.0) -> T:
+    """Run an async WifiManager coroutine from the caller thread and wait for the result."""
+    if not self._running or not self._loop or not self._manager:
+      return default
+    try:
+      future = asyncio.run_coroutine_threadsafe(coro_fn(self._manager), self._loop)
+      return future.result(timeout=timeout)
+    except Exception as e:
+      cloudlog.error(f"WifiManagerWrapper async access failed: {e}")
       return default

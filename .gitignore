@@ -135,3 +135,19 @@ opendbc/dbc/*_generated.dbc
 cppcheck-addon-ctu-file-list
 opendbc/safety/tests/coverage-out
 .sentry-native/
+
+# Local backup / scratch artifacts (2026-12-30)
+.bp_*_backup_*/
+bp_ui_*/
+*.bak*
+*.stopbak
+*.gap2bak
+*.diagbak
+hud_shot.png
+
+*.startbak
+*.stopbak
+*.gap2bak
+*.distract02_bak
+*配额：蓝
+*记录一下*/

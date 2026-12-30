@@ -1,7 +1,8 @@
 import pyray as rl
 from openpilot.common.params import Params
-from openpilot.system.ui.lib.application import gui_app, FontWeight
+from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos
 from openpilot.system.ui.lib.widget import Widget
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 
 class ExperimentalModeButton(Widget):
@@ -18,9 +19,11 @@ class ExperimentalModeButton(Widget):
 
     self.chill_pixmap = gui_app.texture("icons/couch.png", self.img_width, self.img_width)
     self.experimental_pixmap = gui_app.texture("icons/experimental_grey.png", self.img_width, self.img_width)
+    self._exp_text = tr("EXPERIMENTAL MODE ON")
+    self._chill_text = tr("CHILL MODE ON")
 
   def _get_gradient_colors(self):
-    alpha = 0xCC if self.is_pressed else 0xFF
+    alpha = 0xCC if self._is_pressed else 0xFF
 
     if self.experimental_mode:
       return rl.Color(255, 155, 63, alpha), rl.Color(219, 56, 34, alpha)
@@ -32,19 +35,12 @@ class ExperimentalModeButton(Widget):
     rl.draw_rectangle_gradient_h(int(rect.x), int(rect.y), int(rect.width), int(rect.height),
                                  start_color, end_color)
 
-  def _handle_interaction(self, rect):
-    mouse_pos = rl.get_mouse_position()
-    mouse_in_rect = rl.check_collision_point_rec(mouse_pos, rect)
-
-    self.is_pressed = mouse_in_rect and rl.is_mouse_button_down(rl.MOUSE_BUTTON_LEFT)
-    return mouse_in_rect and rl.is_mouse_button_released(rl.MOUSE_BUTTON_LEFT)
+  def _handle_mouse_release(self, mouse_pos: MousePos):
+    self.experimental_mode = not self.experimental_mode
+    self.params.put_bool("ExperimentalMode", self.experimental_mode)
+    return True
 
   def _render(self, rect):
-    if self._handle_interaction(rect):
-      self.experimental_mode = not self.experimental_mode
-      # TODO: Opening settings for ExperimentalMode
-      self.params.put_bool("ExperimentalMode", self.experimental_mode)
-
     rl.draw_rectangle_rounded(rect, 0.08, 20, rl.Color(255, 255, 255, 255))
 
     rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
@@ -57,7 +53,7 @@ class ExperimentalModeButton(Widget):
     rl.draw_line_ex(rl.Vector2(line_x, rect.y), rl.Vector2(line_x, rect.y + rect.height), 3, separator_color)
 
     # Draw text label (left aligned)
-    text = "EXPERIMENTAL MODE ON" if self.experimental_mode else "CHILL MODE ON"
+    text = self._exp_text if self.experimental_mode else self._chill_text
     text_x = rect.x + self.horizontal_padding
     text_y = rect.y + rect.height / 2 - 45 // 2  # Center vertically
 

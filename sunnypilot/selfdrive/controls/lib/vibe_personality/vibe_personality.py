@@ -9,47 +9,64 @@ from cereal import log, custom
 import numpy as np
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
+from openpilot.sunnypilot.selfdrive.controls.lib.vibe_personality import vibe_config as vc
 
 LongPersonality = log.LongitudinalPersonality
 AccelPersonality = custom.LongitudinalPlanSP.AccelerationPersonality
 
 # Acceleration Profiles mapped to AccelPersonality (eco/normal/sport)
+# Defaults are kept here for reference; live values are loaded from Params
+# (VibeAccelSport / VibeAccelNormal / VibeAccelEco) by _load_tuning().
 MAX_ACCEL_PROFILES = {
-  AccelPersonality.eco:       [2.00, 2.00, 1.32, 0.85, .58,  .46, .365, .317, .089],  # eco
-  AccelPersonality.normal:    [2.00, 2.00, 1.42, 1.10, .65,  .56, .43, .36, .12],   # normal
-  AccelPersonality.sport:     [2.00, 2.00, 1.52, 1.40, .80,  .70, .53, .46, .20],   # sport
+  AccelPersonality.sport:     list(vc.MAX_ACCEL_BASE_PROFILES[0]),
+  AccelPersonality.normal:    list(vc.MAX_ACCEL_BASE_PROFILES[1]),
+  AccelPersonality.eco:       list(vc.MAX_ACCEL_BASE_PROFILES[2]),
 }
-MAX_ACCEL_BREAKPOINTS =       [0.,   6.,   9.,   11.,  16.,  20., 25., 30., 55.]
+MAX_ACCEL_BREAKPOINTS =       list(vc.MAX_ACCEL_BREAKPOINTS)
 
 # Braking profiles mapped to LongPersonality (relaxed/standard/aggressive)
 MIN_ACCEL_PROFILES = {
-  LongPersonality.relaxed:    [-1.20, -1.20],  # gentler braking
-  LongPersonality.standard:   [-1.30, -1.30],  # normal braking
-  LongPersonality.aggressive: [-1.40, -1.40],  # more aggressive braking
+  LongPersonality.aggressive: [vc.BRAKE_DEFAULTS[0], vc.BRAKE_DEFAULTS[0]],
+  LongPersonality.standard:   [vc.BRAKE_DEFAULTS[1], vc.BRAKE_DEFAULTS[1]],
+  LongPersonality.relaxed:    [vc.BRAKE_DEFAULTS[2], vc.BRAKE_DEFAULTS[2]],
 }
-MIN_ACCEL_BREAKPOINTS =       [0., 50.]
+MIN_ACCEL_BREAKPOINTS =       list(vc.MIN_ACCEL_BREAKPOINTS)
 
 # Following Distance Profiles mapped to LongPersonality (relaxed/standard/aggressive)
 FOLLOW_DISTANCE_PROFILES = {
-  LongPersonality.relaxed: {
-    'x_vel':  [0.,   19.7, 22.2, 40.],
-    'y_dist': [1.40, 1.40, 1.65, 1.65]  # longer following distance
+  LongPersonality.aggressive: {
+    'x_vel':  list(vc.FOLLOW_X_VEL),
+    'y_dist': [vc.FOLLOW_DEFAULTS[0][0], vc.FOLLOW_DEFAULTS[0][0], vc.FOLLOW_DEFAULTS[0][1], vc.FOLLOW_DEFAULTS[0][1]],
   },
   LongPersonality.standard: {
-    'x_vel':  [0.,   19.7, 22.2, 40.],
-    'y_dist': [1.35, 1.35, 1.40, 1.40]  # normal following distance
+    'x_vel':  list(vc.FOLLOW_X_VEL),
+    'y_dist': [vc.FOLLOW_DEFAULTS[1][0], vc.FOLLOW_DEFAULTS[1][0], vc.FOLLOW_DEFAULTS[1][1], vc.FOLLOW_DEFAULTS[1][1]],
   },
-  LongPersonality.aggressive: {
-    'x_vel':  [0.,   19.7, 22.2, 40.],
-    'y_dist': [1.20, 1.20, 1.30, 1.30]  # shorter following distance
-  }
+  LongPersonality.relaxed: {
+    'x_vel':  list(vc.FOLLOW_X_VEL),
+    'y_dist': [vc.FOLLOW_DEFAULTS[2][0], vc.FOLLOW_DEFAULTS[2][0], vc.FOLLOW_DEFAULTS[2][1], vc.FOLLOW_DEFAULTS[2][1]],
+  },
 }
+
+# Map personality enum values to vibe_config keys (enum values match 0/1/2)
+_ACCEL_ENUM_TO_IDX = {
+  AccelPersonality.sport: 0,
+  AccelPersonality.normal: 1,
+  AccelPersonality.eco: 2,
+}
+_LONG_ENUM_TO_IDX = {
+  LongPersonality.aggressive: 0,
+  LongPersonality.standard: 1,
+  LongPersonality.relaxed: 2,
+}
+
 
 class VibePersonalityController:
   """
   Controller for managing separated acceleration and distance controls:
   - AccelPersonality controls acceleration behavior (eco, normal, sport)
   - LongPersonality controls braking and following distance (relaxed, standard, aggressive)
+  - VibeFollowPersonality optionally overrides the following distance personality
   """
 
   def __init__(self):
@@ -59,18 +76,44 @@ class VibePersonalityController:
     # Separate personalities for acceleration and distance control
     self.accel_personality = AccelPersonality.normal
     self.long_personality = LongPersonality.standard
+    self.follow_personality = LongPersonality.standard
 
     # Parameter keys
     self.param_keys = {
-      'accel_personality': 'AccelPersonality',        # eco=0, normal=1, sport=2
-      'long_personality': 'LongitudinalPersonality',  # relaxed=0, standard=1, aggressive=2
+      'accel_personality': 'AccelPersonality',        # sport=0, normal=1, eco=2
+      'long_personality': 'LongitudinalPersonality',  # aggressive=0, standard=1, relaxed=2
+      'follow_personality': vc.FOLLOW_PERSONALITY_PARAM,
       'enabled': 'VibePersonalityEnabled',
       'accel_enabled': 'VibeAccelPersonalityEnabled',
       'follow_enabled': 'VibeFollowPersonalityEnabled'
     }
 
+    # Live tuning profiles (overridden by Params in _load_tuning)
+    self.max_accel_profiles = {k: list(v) for k, v in MAX_ACCEL_PROFILES.items()}
+    self.min_accel_profiles = {k: list(v) for k, v in MIN_ACCEL_PROFILES.items()}
+    self.follow_distance_profiles = {
+      k: {'x_vel': list(v['x_vel']), 'y_dist': list(v['y_dist'])}
+      for k, v in FOLLOW_DISTANCE_PROFILES.items()
+    }
+
     # Precompute slopes for all personalities
+    self._load_tuning()
     self._precompute_slopes()
+
+  def _load_tuning(self):
+    """Reload tuning values from Params into the live profiles."""
+    for personality, idx in _ACCEL_ENUM_TO_IDX.items():
+      self.max_accel_profiles[personality] = vc.accel_profile(self.params, idx)
+
+    for personality, idx in _LONG_ENUM_TO_IDX.items():
+      brake = vc.brake_limit(self.params, idx)
+      self.min_accel_profiles[personality] = [brake, brake]
+
+      low, high = vc.follow_times(self.params, idx)
+      self.follow_distance_profiles[personality] = {
+        'x_vel': list(vc.FOLLOW_X_VEL),
+        'y_dist': [low, low, high, high],
+      }
 
   def _precompute_slopes(self):
     """Precompute all interpolation slopes for efficiency"""
@@ -80,16 +123,16 @@ class VibePersonalityController:
 
     # Precompute for AccelPersonality (acceleration)
     for personality in [AccelPersonality.eco, AccelPersonality.normal, AccelPersonality.sport]:
-      if personality in MAX_ACCEL_PROFILES:
-        self.max_accel_slopes[personality] = self._compute_slopes(MAX_ACCEL_BREAKPOINTS, MAX_ACCEL_PROFILES[personality])
+      if personality in self.max_accel_profiles:
+        self.max_accel_slopes[personality] = self._compute_slopes(MAX_ACCEL_BREAKPOINTS, self.max_accel_profiles[personality])
 
     # Precompute for LongPersonality (braking and following)
     for personality in [LongPersonality.relaxed, LongPersonality.standard, LongPersonality.aggressive]:
-      if personality in MIN_ACCEL_PROFILES:
-        self.min_accel_slopes[personality] = self._compute_slopes(MIN_ACCEL_BREAKPOINTS, MIN_ACCEL_PROFILES[personality])
+      if personality in self.min_accel_profiles:
+        self.min_accel_slopes[personality] = self._compute_slopes(MIN_ACCEL_BREAKPOINTS, self.min_accel_profiles[personality])
 
-      if personality in FOLLOW_DISTANCE_PROFILES:
-        profile = FOLLOW_DISTANCE_PROFILES[personality]
+      if personality in self.follow_distance_profiles:
+        profile = self.follow_distance_profiles[personality]
         self.follow_distance_slopes[personality] = self._compute_slopes(profile['x_vel'], profile['y_dist'])
 
   def _update_from_params(self):
@@ -117,6 +160,14 @@ class VibePersonalityController:
     except (ValueError, TypeError):
       pass
 
+    # Following distance personality falls back to LongPersonality when unset
+    follow_idx = vc.follow_personality(self.params, int(self.long_personality))
+    self.follow_personality = follow_idx
+
+    # Refresh tuning values (following gaps, braking limits, accel curve)
+    self._load_tuning()
+    self._precompute_slopes()
+
   def _get_toggle_state(self, key: str, default: bool = True) -> bool:
     """Get toggle state with default fallback"""
     return self.params.get_bool(self.param_keys.get(key, key)) if key in self.param_keys else default
@@ -128,7 +179,7 @@ class VibePersonalityController:
 
   # AccelPersonality Management (for acceleration)
   def set_accel_personality(self, personality: int) -> bool:
-    """Set AccelPersonality (eco=0, normal=1, sport=2)"""
+    """Set AccelPersonality (sport=0, normal=1, eco=2)"""
     if personality in [AccelPersonality.eco, AccelPersonality.normal, AccelPersonality.sport]:
       self.accel_personality = personality
       self.params.put(self.param_keys['accel_personality'], str(personality))
@@ -150,7 +201,7 @@ class VibePersonalityController:
 
   # LongPersonality Management (for braking and following distance)
   def set_long_personality(self, personality: int) -> bool:
-    """Set LongPersonality (relaxed=0, standard=1, aggressive=2)"""
+    """Set LongPersonality (aggressive=0, standard=1, relaxed=2)"""
     if personality in [LongPersonality.relaxed, LongPersonality.standard, LongPersonality.aggressive]:
       self.long_personality = personality
       self.params.put(self.param_keys['long_personality'], str(personality))
@@ -169,6 +220,11 @@ class VibePersonalityController:
     """Get current LongPersonality"""
     self._update_from_params()
     return int(self.long_personality)
+
+  def get_follow_personality(self) -> int:
+    """Get current following-distance personality (falls back to LongPersonality)"""
+    self._update_from_params()
+    return int(self.follow_personality)
 
   # Toggle Functions
   def toggle_personality(self): return self._toggle_flag('enabled')
@@ -209,11 +265,11 @@ class VibePersonalityController:
 
     try:
       # Max acceleration from AccelPersonality
-      max_a = self._interpolate(v_ego, MAX_ACCEL_BREAKPOINTS, MAX_ACCEL_PROFILES[self.accel_personality],
+      max_a = self._interpolate(v_ego, MAX_ACCEL_BREAKPOINTS, self.max_accel_profiles[self.accel_personality],
                                 self.max_accel_slopes[self.accel_personality])
 
       # Min acceleration (braking) from LongPersonality
-      min_a = self._interpolate(v_ego, MIN_ACCEL_BREAKPOINTS, MIN_ACCEL_PROFILES[self.long_personality],
+      min_a = self._interpolate(v_ego, MIN_ACCEL_BREAKPOINTS, self.min_accel_profiles[self.long_personality],
                                 self.min_accel_slopes[self.long_personality])
 
       return float(min_a), float(max_a)
@@ -221,15 +277,15 @@ class VibePersonalityController:
       return None
 
   def get_follow_distance_multiplier(self, v_ego: float) -> float | None:
-    """Get following distance multiplier based on LongPersonality only"""
+    """Get following distance multiplier based on follow personality (or LongPersonality)"""
     self._update_from_params()
     if not self.is_follow_enabled():
       return None
 
     try:
-      profile = FOLLOW_DISTANCE_PROFILES[self.long_personality]
+      profile = self.follow_distance_profiles[self.follow_personality]
       multiplier = float(self._interpolate(v_ego, profile['x_vel'], profile['y_dist'],
-                                           self.follow_distance_slopes[self.long_personality]))
+                                           self.follow_distance_slopes[self.follow_personality]))
       return multiplier
     except (KeyError, IndexError):
       return None
@@ -246,6 +302,8 @@ class VibePersonalityController:
       "accel_personality_int": self.accel_personality,
       "long_personality": long_names.get(self.long_personality, "Unknown"),
       "long_personality_int": self.long_personality,
+      "follow_personality": long_names.get(self.follow_personality, "Unknown"),
+      "follow_personality_int": self.follow_personality,
       "enabled": self._get_toggle_state('enabled'),
       "accel_enabled": self._get_toggle_state('accel_enabled'),
       "follow_enabled": self._get_toggle_state('follow_enabled'),
@@ -269,6 +327,7 @@ class VibePersonalityController:
     """Reset to default modes"""
     self.accel_personality = AccelPersonality.normal
     self.long_personality = LongPersonality.standard
+    self.follow_personality = LongPersonality.standard
     self.frame = 0
 
   def update(self):

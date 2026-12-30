@@ -5,11 +5,14 @@ from enum import IntEnum
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.widgets.offroad_alerts import UpdateAlert, OffroadAlert
 from openpilot.selfdrive.ui.widgets.exp_mode_button import ExperimentalModeButton
-from openpilot.selfdrive.ui.widgets.prime import PrimeWidget
-from openpilot.selfdrive.ui.widgets.setup import SetupWidget
+from openpilot.selfdrive.ui.widgets.style_card import StyleCard
+from openpilot.selfdrive.ui.widgets.trip_stats_card import TripStatsCard
+from openpilot.selfdrive.ui.widgets.system_stats_card import SystemStatsCard
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.application import gui_app, FontWeight, DEFAULT_TEXT_COLOR
 from openpilot.system.ui.lib.widget import Widget
+from openpilot.sunnypilot.selfdrive.controls.lib.vibe_personality import vibe_config as vc
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 HEADER_HEIGHT = 80
 HEAD_BUTTON_FONT_SIZE = 40
@@ -18,7 +21,8 @@ SPACING = 25
 RIGHT_COLUMN_WIDTH = 750
 REFRESH_INTERVAL = 10.0
 
-PRIME_BG_COLOR = rl.Color(51, 51, 51, 255)
+DRIVING_STYLE_OPTIONS = (("Aggressive", 0), ("Standard", 1), ("Relaxed", 2))
+ACCEL_STYLE_OPTIONS = (("Sport", 0), ("Normal", 1), ("Eco", 2))
 
 
 class HomeLayoutState(IntEnum):
@@ -41,6 +45,7 @@ class HomeLayout(Widget):
 
     self.update_available = False
     self.alert_count = 0
+    self._version_text = "openpilot"
 
     self.header_rect = rl.Rectangle(0, 0, 0, 0)
     self.content_rect = rl.Rectangle(0, 0, 0, 0)
@@ -50,8 +55,16 @@ class HomeLayout(Widget):
     self.update_notif_rect = rl.Rectangle(0, 0, 200, HEADER_HEIGHT - 10)
     self.alert_notif_rect = rl.Rectangle(0, 0, 220, HEADER_HEIGHT - 10)
 
-    self._prime_widget = PrimeWidget()
-    self._setup_widget = SetupWidget()
+    self._trip_card = TripStatsCard()
+    self._system_card = SystemStatsCard()
+    self._driving_card = StyleCard(
+      "Driving Style", "LongitudinalPersonality", DRIVING_STYLE_OPTIONS, self._driving_style_subtitle,
+      rl.Color(37, 99, 235, 255), rl.Color(14, 165, 233, 255),
+    )
+    self._accel_card = StyleCard(
+      "Acceleration Style", "AccelPersonality", ACCEL_STYLE_OPTIONS, self._accel_style_subtitle,
+      rl.Color(22, 163, 74, 255), rl.Color(16, 185, 129, 255),
+    )
 
     self._exp_mode_button = ExperimentalModeButton()
     self._setup_callbacks()
@@ -111,10 +124,14 @@ class HomeLayout(Widget):
     self.alert_notif_rect.y = self.header_rect.y + (self.header_rect.height - 60) // 2
 
   def _handle_input(self):
-    if not rl.is_mouse_button_pressed(rl.MouseButton.MOUSE_BUTTON_LEFT):
+    if gui_app.click_suppressed:
       return
-
-    mouse_pos = rl.get_mouse_position()
+    mouse_pos = None
+    for ev in gui_app.mouse_events:
+      if ev.left_released:
+        mouse_pos = ev.pos
+    if mouse_pos is None:
+      return
 
     if self.update_available and rl.check_collision_point_rec(mouse_pos, self.update_notif_rect):
       self._set_state(HomeLayoutState.UPDATE)
@@ -139,7 +156,7 @@ class HomeLayout(Widget):
       highlight_color = rl.Color(255, 140, 40, 255) if self.current_state == HomeLayoutState.UPDATE else rl.Color(255, 102, 0, 255)
       rl.draw_rectangle_rounded(self.update_notif_rect, 0.3, 10, highlight_color)
 
-      text = "UPDATE"
+      text = tr("UPDATE")
       text_width = measure_text_cached(font, text, HEAD_BUTTON_FONT_SIZE).x
       text_x = self.update_notif_rect.x + (self.update_notif_rect.width - text_width) // 2
       text_y = self.update_notif_rect.y + (self.update_notif_rect.height - HEAD_BUTTON_FONT_SIZE) // 2
@@ -151,14 +168,14 @@ class HomeLayout(Widget):
       highlight_color = rl.Color(255, 70, 70, 255) if self.current_state == HomeLayoutState.ALERTS else rl.Color(226, 44, 44, 255)
       rl.draw_rectangle_rounded(self.alert_notif_rect, 0.3, 10, highlight_color)
 
-      alert_text = f"{self.alert_count} ALERT{'S' if self.alert_count > 1 else ''}"
+      alert_text = tr("{} ALERTS").format(self.alert_count) if self.alert_count > 1 else tr("{} ALERT").format(self.alert_count)
       text_width = measure_text_cached(font, alert_text, HEAD_BUTTON_FONT_SIZE).x
       text_x = self.alert_notif_rect.x + (self.alert_notif_rect.width - text_width) // 2
       text_y = self.alert_notif_rect.y + (self.alert_notif_rect.height - HEAD_BUTTON_FONT_SIZE) // 2
       rl.draw_text_ex(font, alert_text, rl.Vector2(int(text_x), int(text_y)), HEAD_BUTTON_FONT_SIZE, 0, rl.WHITE)
 
     # Version text (right aligned)
-    version_text = self._get_version_text()
+    version_text = self._version_text
     text_width = measure_text_cached(gui_app.font(FontWeight.NORMAL), version_text, 48).x
     version_x = self.header_rect.x + self.header_rect.width - text_width
     version_y = self.header_rect.y + (self.header_rect.height - 48) // 2
@@ -175,7 +192,38 @@ class HomeLayout(Widget):
     self.offroad_alert.render(self.content_rect)
 
   def _render_left_column(self):
-    self._prime_widget.render(self.left_column_rect)
+    # Two equal cards fill the whole left column, matching the right column layout.
+    card_height = max(0.0, (self.left_column_rect.height - SPACING) / 2)
+    trip_rect = rl.Rectangle(self.left_column_rect.x, self.left_column_rect.y,
+                             self.left_column_rect.width, card_height)
+    self._trip_card.render(trip_rect)
+
+    system_rect = rl.Rectangle(self.left_column_rect.x, trip_rect.y + card_height + SPACING,
+                               self.left_column_rect.width, card_height)
+    self._system_card.render(system_rect)
+
+  @staticmethod
+  def _personality_index(params, key: str, default: int = 1) -> int:
+    try:
+      raw = params.get(key, encoding="utf-8")
+      if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+      value = default if raw in (None, "") else int(raw)
+    except (TypeError, ValueError):
+      value = default
+    return max(0, min(2, value))
+
+  def _driving_style_subtitle(self) -> str:
+    long_idx = self._personality_index(self.params, "LongitudinalPersonality", 1)
+    follow_idx = vc.follow_personality(self.params, long_idx)
+    low, high = vc.follow_times(self.params, follow_idx)
+    brake = vc.brake_limit(self.params, long_idx)
+    return tr("Follow {}-{} s | Brake {} m/s^2").format(f"{low:.2f}", f"{high:.2f}", f"{brake:.2f}")
+
+  def _accel_style_subtitle(self) -> str:
+    accel_idx = self._personality_index(self.params, "AccelPersonality", 1)
+    ref = vc.accel_reference(self.params, accel_idx)
+    return tr("Max accel {} m/s^2").format(f"{ref:.2f}")
 
   def _render_right_column(self):
     exp_height = 125
@@ -184,18 +232,21 @@ class HomeLayout(Widget):
     )
     self._exp_mode_button.render(exp_rect)
 
-    setup_rect = rl.Rectangle(
-      self.right_column_rect.x,
-      self.right_column_rect.y + exp_height + SPACING,
-      self.right_column_rect.width,
-      self.right_column_rect.height - exp_height - SPACING,
-    )
-    self._setup_widget.render(setup_rect)
+    top = self.right_column_rect.y + exp_height + SPACING
+    available = self.right_column_rect.height - exp_height - SPACING
+    card_height = max(0.0, (available - SPACING) / 2)
+    driving_rect = rl.Rectangle(self.right_column_rect.x, top, self.right_column_rect.width, card_height)
+    self._driving_card.render(driving_rect)
+
+    accel_y = top + card_height + SPACING
+    accel_rect = rl.Rectangle(self.right_column_rect.x, accel_y, self.right_column_rect.width, card_height)
+    self._accel_card.render(accel_rect)
 
   def _refresh(self):
     # TODO: implement _update_state with a timer
     self.update_available = self.update_alert.refresh()
     self.alert_count = self.offroad_alert.refresh()
+    self._version_text = self._get_version_text()
     self._update_state_priority(self.update_available, self.alert_count > 0)
 
   def _update_state_priority(self, update_available: bool, alerts_present: bool):

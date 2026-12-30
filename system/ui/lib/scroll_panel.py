@@ -33,27 +33,68 @@ class GuiScrollPanel:
     self._show_vertical_scroll_bar: bool = show_vertical_scroll_bar
     self._velocity_y = 0.0  # Velocity for inertia
     self._is_dragging: bool = False
+    self._dragged_this_touch: bool = False
     self._bounce_offset: float = 0.0
     self._velocity_history: deque[float] = deque(maxlen=VELOCITY_HISTORY_SIZE)
     self._last_drag_time: float = 0.0
     self._content_rect: rl.Rectangle | None = None
     self._bounds_rect: rl.Rectangle | None = None
+    self._last_pos: MousePos = MousePos(0, 0)
 
   def handle_scroll(self, bounds: rl.Rectangle, content: rl.Rectangle) -> rl.Vector2:
-    # TODO: HACK: this class is driven by mouse events, so we need to ensure we have at least one event to process
-    for mouse_event in gui_app.mouse_events or [MouseEvent(MousePos(0, 0), False, False, False, time.monotonic())]:
-      self._handle_mouse_event(mouse_event, bounds, content)
+    events = gui_app.mouse_events
+    if events:
+      for mouse_event in events:
+        self._handle_mouse_event(mouse_event, bounds, content)
+    else:
+      # Still advance inertia/bounce on frames without input. Reuse the last
+      # known pointer position (never (0, 0), which would fake a huge drag
+      # delta) and the real button state so a held finger keeps the drag alive
+      # while a missed release (e.g. a modal covered the panel) ends it.
+      down = rl.is_mouse_button_down(rl.MouseButton.MOUSE_BUTTON_LEFT)
+      dummy = MouseEvent(self._last_pos, False, False, down, time.monotonic())
+      self._handle_mouse_event(dummy, bounds, content)
     return self._offset
+
+  def _end_drag(self, max_scroll_y: float):
+    # Calculate flick velocity (only for real drags, never for taps)
+    if self._velocity_history and self._dragged_this_touch:
+      total_weight = 0
+      weighted_velocity = 0.0
+
+      for i, v in enumerate(self._velocity_history):
+        weight = i + 1
+        weighted_velocity += v * weight
+        total_weight += weight
+
+      if total_weight > 0:
+        avg_velocity = weighted_velocity / total_weight
+        self._velocity_y = avg_velocity * FLICK_MULTIPLIER
+
+    # Check bounds
+    if self._offset.y > 0 or self._offset.y < -max_scroll_y:
+      self._scroll_state = ScrollState.BOUNCING
+    else:
+      self._scroll_state = ScrollState.IDLE
+
+    # A drag must never be reported as a tap on the items underneath.
+    if self._dragged_this_touch:
+      gui_app.suppress_click()
+    self._is_dragging = False
+    self._dragged_this_touch = False
+    self._velocity_history.clear()
 
   def _handle_mouse_event(self, mouse_event: MouseEvent, bounds: rl.Rectangle, content: rl.Rectangle):
     # Store rectangles for reference
     self._content_rect = content
     self._bounds_rect = bounds
+    if mouse_event.left_pressed or mouse_event.left_down or mouse_event.left_released:
+      self._last_pos = mouse_event.pos
 
     max_scroll_y = max(content.height - bounds.height, 0)
 
-    # Start dragging on mouse press
-    if rl.check_collision_point_rec(mouse_event.pos, bounds) and mouse_event.left_pressed:
+    # Start dragging on mouse press (only when there is something to scroll)
+    if rl.check_collision_point_rec(mouse_event.pos, bounds) and mouse_event.left_pressed and max_scroll_y > 0:
       if self._scroll_state == ScrollState.IDLE or self._scroll_state == ScrollState.BOUNCING:
         self._scroll_state = ScrollState.DRAGGING_CONTENT
         if self._show_vertical_scroll_bar:
@@ -65,6 +106,7 @@ class GuiScrollPanel:
         # TODO: hacky
         # when clicking while moving, go straight into dragging
         self._is_dragging = abs(self._velocity_y) > MIN_VELOCITY
+        self._dragged_this_touch = self._is_dragging
         self._last_mouse_y = mouse_event.pos.y
         self._start_mouse_y = mouse_event.pos.y
         self._last_drag_time = mouse_event.t
@@ -90,6 +132,7 @@ class GuiScrollPanel:
         total_drag = abs(mouse_event.pos.y - self._start_mouse_y)
         if total_drag > DRAG_THRESHOLD:
           self._is_dragging = True
+          self._dragged_this_touch = True
 
         if self._scroll_state == ScrollState.DRAGGING_CONTENT:
           # Add resistance at boundaries
@@ -103,26 +146,8 @@ class GuiScrollPanel:
 
         self._last_mouse_y = mouse_event.pos.y
 
-      elif mouse_event.left_released:
-        # Calculate flick velocity
-        if self._velocity_history:
-          total_weight = 0
-          weighted_velocity = 0.0
-
-          for i, v in enumerate(self._velocity_history):
-            weight = i + 1
-            weighted_velocity += v * weight
-            total_weight += weight
-
-          if total_weight > 0:
-            avg_velocity = weighted_velocity / total_weight
-            self._velocity_y = avg_velocity * FLICK_MULTIPLIER
-
-        # Check bounds
-        if self._offset.y > 0 or self._offset.y < -max_scroll_y:
-          self._scroll_state = ScrollState.BOUNCING
-        else:
-          self._scroll_state = ScrollState.IDLE
+      else:
+        self._end_drag(max_scroll_y)
 
     # Handle mouse wheel
     wheel_move = rl.get_mouse_wheel_move()

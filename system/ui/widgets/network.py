@@ -3,20 +3,26 @@ from threading import Lock
 from typing import Literal
 
 import pyray as rl
-from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.button import ButtonStyle, gui_button
 from openpilot.system.ui.lib.label import gui_label
 from openpilot.system.ui.lib.scroll_panel import GuiScrollPanel
 from openpilot.system.ui.lib.wifi_manager import NetworkInfo, WifiManagerCallbacks, WifiManagerWrapper, SecurityType
 from openpilot.system.ui.widgets.keyboard import Keyboard
 from openpilot.system.ui.widgets.confirm_dialog import confirm_dialog
+from openpilot.system.ui.widgets.network_advanced import AdvancedNetworkSettings
 from openpilot.system.ui.lib.widget import Widget
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 NM_DEVICE_STATE_NEED_AUTH = 60
 MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 64
 ITEM_HEIGHT = 160
 ICON_SIZE = 50
+HEADER_HEIGHT = 120
+CONNECTED_COLOR = rl.Color(46, 204, 113, 255)
+CONNECTING_COLOR = rl.Color(255, 213, 0, 255)
+DISCONNECTED_COLOR = rl.Color(170, 170, 170, 255)
 
 STRENGTH_ICONS = [
   "icons/wifi_strength_low.png",
@@ -69,6 +75,8 @@ class WifiManagerUI(Widget):
     self._networks: list[NetworkInfo] = []
     self._lock = Lock()
     self.wifi_manager = wifi_manager
+    self._page = "wifi"
+    self._advanced_ui: AdvancedNetworkSettings | None = None
 
     self.wifi_manager.set_callbacks(
       WifiManagerCallbacks(
@@ -82,21 +90,49 @@ class WifiManagerUI(Widget):
     self.wifi_manager.start()
     self.wifi_manager.connect()
 
+  def _show_wifi_page(self):
+    self._page = "wifi"
+
+  def _show_advanced_page(self):
+    if self._advanced_ui is None:
+      self._advanced_ui = AdvancedNetworkSettings(self.wifi_manager, on_back=self._show_wifi_page)
+    self._page = "advanced"
+    self._advanced_ui.refresh_values(force=True)
+
   def _render(self, rect: rl.Rectangle):
     with self._lock:
-      if not self._networks:
-        gui_label(rect, "Scanning Wi-Fi networks...", 72, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
-        return
+      state = self.state
+      networks = list(self._networks)
 
-      match self.state:
-        case StateNeedsAuth(network):
-          self.keyboard.set_title("Enter password", f"for {network.ssid}")
-          gui_app.set_modal_overlay(self.keyboard, lambda result: self._on_password_entered(network, result))
-        case StateShowForgetConfirm(network):
-          gui_app.set_modal_overlay(lambda: confirm_dialog(f'Forget Wi-Fi Network "{network.ssid}"?', "Forget"),
-                                    callback=lambda result: self.on_forgot_confirm_finished(network, result))
-        case _:
-          self._draw_network_list(rect)
+    match state:
+      case StateNeedsAuth(network):
+        self.keyboard.set_title(tr("Enter password"), f"{tr('for')} {network.ssid}")
+        gui_app.set_modal_overlay(self.keyboard, lambda result: self._on_password_entered(network, result))
+        return
+      case StateShowForgetConfirm(network):
+        gui_app.set_modal_overlay(
+          lambda: confirm_dialog(tr('Forget Wi-Fi Network "{ssid}"?').format(ssid=network.ssid), tr("Forget")),
+          callback=lambda result: self.on_forgot_confirm_finished(network, result))
+        return
+      case _:
+        pass
+
+    if self._page == "advanced" and self._advanced_ui is not None:
+      self._advanced_ui.render(rect)
+      return
+
+    self._draw_advanced_button(rect)
+    if not networks:
+      gui_label(rl.Rectangle(rect.x, rect.y + HEADER_HEIGHT, rect.width, max(0.0, rect.height - HEADER_HEIGHT)),
+                tr("Scanning Wi-Fi networks..."), 72, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+      return
+    self._draw_network_list(rect, networks, state)
+
+  def _draw_advanced_button(self, rect: rl.Rectangle):
+    btn_rect = rl.Rectangle(rect.x + rect.width - 360, rect.y + 10, 340, 90)
+    if gui_button(btn_rect, tr("Advanced"), font_size=44, button_style=ButtonStyle.LIST_ACTION,
+                  border_radius=45, text_padding=20):
+      self._show_advanced_page()
 
   def _on_password_entered(self, network: NetworkInfo, result: int):
     if result == 1:
@@ -114,41 +150,65 @@ class WifiManagerUI(Widget):
     elif result == 0:
       self.state = StateIdle()
 
-  def _draw_network_list(self, rect: rl.Rectangle):
-    content_rect = rl.Rectangle(rect.x, rect.y, rect.width, len(self._networks) * ITEM_HEIGHT)
-    offset = self.scroll_panel.handle_scroll(rect, content_rect)
-    clicked = self.scroll_panel.is_touch_valid() and rl.is_mouse_button_released(rl.MouseButton.MOUSE_BUTTON_LEFT)
+  def _draw_connected_header(self, rect: rl.Rectangle):
+    connected = next((n for n in self._networks if n.is_connected), None)
+    if isinstance(self.state, StateConnecting):
+      text = tr("Connecting to: {}").format(self.state.network.ssid)
+      color = CONNECTING_COLOR
+    elif connected is not None:
+      text = tr("Connected to: {}").format(connected.ssid)
+      color = CONNECTED_COLOR
+    else:
+      text = tr("Not connected")
+      color = DISCONNECTED_COLOR
+    gui_label(rl.Rectangle(rect.x, rect.y, max(0.0, rect.width - 380), HEADER_HEIGHT - 10), text, 52,
+              color=color, font_weight=FontWeight.MEDIUM)
+    rl.draw_line(int(rect.x), int(rect.y + HEADER_HEIGHT - 2), int(rect.x + rect.width),
+                 int(rect.y + HEADER_HEIGHT - 2), rl.Color(90, 90, 90, 255))
 
-    rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
-    for i, network in enumerate(self._networks):
-      y_offset = rect.y + i * ITEM_HEIGHT + offset.y
-      item_rect = rl.Rectangle(rect.x, y_offset, rect.width, ITEM_HEIGHT)
-      if not rl.check_collision_recs(item_rect, rect):
+  def _draw_network_list(self, rect: rl.Rectangle, networks: list[NetworkInfo], state: UIState):
+    self._draw_connected_header(rect)
+    list_rect = rl.Rectangle(rect.x, rect.y + HEADER_HEIGHT, rect.width,
+                             max(0.0, rect.height - HEADER_HEIGHT))
+    content_rect = rl.Rectangle(list_rect.x, list_rect.y, list_rect.width, len(networks) * ITEM_HEIGHT)
+    offset = self.scroll_panel.handle_scroll(list_rect, content_rect)
+    click_pos = None
+    if not gui_app.click_suppressed:
+      for ev in gui_app.mouse_events:
+        if ev.left_released:
+          click_pos = ev.pos
+
+    rl.begin_scissor_mode(int(list_rect.x), int(list_rect.y), int(list_rect.width), int(list_rect.height))
+    for i, network in enumerate(networks):
+      y_offset = list_rect.y + i * ITEM_HEIGHT + offset.y
+      item_rect = rl.Rectangle(list_rect.x, y_offset, list_rect.width, ITEM_HEIGHT)
+      if not rl.check_collision_recs(item_rect, list_rect):
         continue
 
-      self._draw_network_item(item_rect, network, clicked)
-      if i < len(self._networks) - 1:
+      self._draw_network_item(item_rect, network, click_pos, state)
+      if i < len(networks) - 1:
         line_y = int(item_rect.y + item_rect.height - 1)
         rl.draw_line(int(item_rect.x), int(line_y), int(item_rect.x + item_rect.width), line_y, rl.LIGHTGRAY)
 
     rl.end_scissor_mode()
 
-  def _draw_network_item(self, rect, network: NetworkInfo, clicked: bool):
+  def _draw_network_item(self, rect, network: NetworkInfo, click_pos, state: UIState):
     spacing = 50
     ssid_rect = rl.Rectangle(rect.x, rect.y, rect.width - self.btn_width * 2, ITEM_HEIGHT)
     signal_icon_rect = rl.Rectangle(rect.x + rect.width - ICON_SIZE, rect.y + (ITEM_HEIGHT - ICON_SIZE) / 2, ICON_SIZE, ICON_SIZE)
     security_icon_rect = rl.Rectangle(signal_icon_rect.x - spacing - ICON_SIZE, rect.y + (ITEM_HEIGHT - ICON_SIZE) / 2, ICON_SIZE, ICON_SIZE)
 
-    gui_label(ssid_rect, network.ssid, 55)
+    gui_label(ssid_rect, network.ssid, 55,
+              color=CONNECTED_COLOR if network.is_connected else rl.WHITE)
 
     status_text = ""
-    match self.state:
+    match state:
       case StateConnecting(network=connecting):
         if connecting.ssid == network.ssid:
-          status_text = "CONNECTING..."
+          status_text = tr("CONNECTING...")
       case StateForgetting(network=forgetting):
         if forgetting.ssid == network.ssid:
-          status_text = "FORGETTING..."
+          status_text = tr("FORGETTING...")
 
     if status_text:
       status_text_rect = rl.Rectangle(security_icon_rect.x - 410, rect.y, 410, ITEM_HEIGHT)
@@ -162,13 +222,13 @@ class WifiManagerUI(Widget):
           self.btn_width,
           80,
         )
-        if isinstance(self.state, StateIdle) and gui_button(forget_btn_rect, "Forget", button_style=ButtonStyle.ACTION) and clicked:
+        if isinstance(state, StateIdle) and gui_button(forget_btn_rect, tr("Forget"), button_style=ButtonStyle.ACTION):
           self.state = StateShowForgetConfirm(network)
 
     self._draw_status_icon(security_icon_rect, network)
     self._draw_signal_strength_icon(signal_icon_rect, network)
 
-    if isinstance(self.state, StateIdle) and rl.check_collision_point_rec(rl.get_mouse_position(), ssid_rect) and clicked:
+    if isinstance(state, StateIdle) and click_pos is not None and rl.check_collision_point_rec(click_pos, ssid_rect):
       if not network.is_saved and network.security_type != SecurityType.OPEN:
         self.state = StateNeedsAuth(network)
       elif not network.is_connected:

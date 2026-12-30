@@ -14,6 +14,11 @@ from sunnypilot.models.helpers import get_active_model_runner
 from sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, use_sunnylink_uploader
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
+# BluePilot: opt-in switch to the source-buildable Python raylib UI.
+# bp-4.0 committed the Qt UI binary but not its C++ sources, so the raylib UI
+# is the only UI that can be rebuilt from source. Default off to preserve
+# the existing prebuilt Qt UI until the BluePilot panels are ported.
+USE_RAYLIB_UI = os.getenv("BP_RAYLIB_UI") is not None
 
 def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started or params.get_bool("IsDriverViewEnabled")
@@ -36,6 +41,13 @@ def ublox(started: bool, params: Params, CP: car.CarParams) -> bool:
   if use_ublox != params.get_bool("UbloxAvailable"):
     params.put_bool("UbloxAvailable", use_ublox)
   return started and use_ublox
+
+def online_navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
+  """Run navd only when online navigation is opted in and an AMap key is set."""
+  try:
+    return bool(params.get_bool("OnlineNavigationEnabled")) and bool(params.get("NavAmapKey"))
+  except Exception:
+    return False
 
 def joystick(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and params.get_bool("JoystickDebugMode")
@@ -60,6 +72,11 @@ def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
 
 def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
+
+def updates_enabled_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # When updates are disabled the updater exits; keep it stopped instead of respawning it.
+  return (not started) and not params.get_bool("DisableUpdates")
+
 
 def use_github_runner(started, params, CP: car.CarParams) -> bool:
   return not PC and params.get_bool("EnableGithubRunner") and not params.get_bool("NetworkMetered")
@@ -113,9 +130,11 @@ procs = [
   PythonProcess("timed", "system.timed", always_run, enabled=not PC),
 
   PythonProcess("modeld", "selfdrive.modeld.modeld", and_(only_onroad, is_stock_model)),
+  PythonProcess("navd", "selfdrive.navigation.navd", online_navigation),
   PythonProcess("dmonitoringmodeld", "selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "system.sensord.sensord", only_onroad, enabled=not PC),
+  PythonProcess("ui", "selfdrive.ui.ui", always_run) if USE_RAYLIB_UI else
   NativeProcess("ui", "selfdrive/ui", ["./ui"], always_run, watchdog_max_dt=(5 if not PC else None)),
   PythonProcess("soundd", "selfdrive.ui.soundd", only_onroad),
   PythonProcess("locationd", "selfdrive.locationd.locationd", only_onroad),
@@ -139,7 +158,7 @@ procs = [
   PythonProcess("radard", "selfdrive.controls.radard", only_onroad),
   PythonProcess("hardwared", "system.hardware.hardwared", always_run),
   PythonProcess("tombstoned", "system.tombstoned", always_run, enabled=not PC),
-  PythonProcess("updated", "system.updated.updated", only_offroad, enabled=not PC),
+  PythonProcess("updated", "system.updated.updated", updates_enabled_offroad, enabled=not PC),
   PythonProcess("uploader", "system.loggerd.uploader", always_run),
   PythonProcess("statsd", "system.statsd", always_run),
 

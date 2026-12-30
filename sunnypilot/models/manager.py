@@ -20,6 +20,11 @@ from cereal import messaging, custom
 from sunnypilot.models.fetcher import ModelFetcher
 from sunnypilot.models.helpers import verify_file, get_active_bundle
 
+# Rebuilding the 70+ capnp ModelBundle objects from cached JSON costs ~100 ms each time.
+# Refresh the parsed list infrequently; keep status heartbeats light so the UI stays in sync.
+MODEL_REFRESH_INTERVAL_S = 60.0
+STATUS_HEARTBEAT_S = 1.0
+
 
 class ModelManagerSP:
   """Manages model downloads and status reporting"""
@@ -33,6 +38,9 @@ class ModelManagerSP:
     self.active_bundle: custom.ModelManagerSP.ModelBundle = get_active_bundle(self.params)
     self._chunk_size = 128 * 1000  # 128 KB chunks
     self._download_start_times: dict[str, float] = {}  # Track start time per model
+    self._last_model_refresh = 0.0
+    self._last_status_publish = 0.0
+    self._active_raw: str | None = None
 
   def _calculate_eta(self, filename: str, progress: float) -> int:
     """Calculate ETA based on elapsed time and current progress"""
@@ -134,6 +142,7 @@ class ModelManagerSP:
 
     model_manager_state.availableBundles = self.available_models
     self.pm.send('modelManagerSP', msg)
+    self._last_status_publish = time.monotonic()
 
   async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str) -> None:
     """Downloads all models in a bundle"""
@@ -160,14 +169,30 @@ class ModelManagerSP:
     """Main entry point for downloading a model bundle"""
     asyncio.run(self._download_bundle(model_bundle, destination_path))
 
+  def _sync_active_bundle(self) -> None:
+    """Parse ModelManager_ActiveBundle only when its raw value changes."""
+    try:
+      raw = self.params.get("ModelManager_ActiveBundle", block=False, encoding="utf-8") or ""
+    except Exception:
+      raw = ""
+    if raw != self._active_raw:
+      self._active_raw = raw
+      self.active_bundle = get_active_bundle(self.params)
+
   def main_thread(self) -> None:
     """Main thread for model management"""
     rk = Ratekeeper(1, print_delay_threshold=None)
 
     while True:
       try:
-        self.available_models = self.model_fetcher.get_available_bundles()
-        self.active_bundle = get_active_bundle(self.params)
+        now = time.monotonic()
+        if self._last_model_refresh == 0.0 or (now - self._last_model_refresh) >= MODEL_REFRESH_INTERVAL_S:
+          try:
+            self.available_models = self.model_fetcher.get_available_bundles()
+          finally:
+            self._last_model_refresh = time.monotonic()
+
+        self._sync_active_bundle()
 
         if index_to_download := self.params.get("ModelManager_DownloadIndex", block=False, encoding="utf-8"):
           if model_to_download := next((model for model in self.available_models if model.index == int(index_to_download)), None):
@@ -177,12 +202,15 @@ class ModelManagerSP:
               cloudlog.exception(e)
             finally:
               self.params.put("ModelManager_DownloadIndex", "")
+              self._active_raw = None
+              self._sync_active_bundle()
 
         if self.params.get("ModelManager_ClearCache", block=False, encoding="utf-8"):
             self.clear_model_cache()
             self.params.remove("ModelManager_ClearCache")
 
-        self._report_status()
+        if time.monotonic() - self._last_status_publish >= STATUS_HEARTBEAT_S:
+          self._report_status()
         rk.keep_time()
 
       except Exception as e:

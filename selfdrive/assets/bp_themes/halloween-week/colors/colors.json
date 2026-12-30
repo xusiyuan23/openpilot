@@ -1,0 +1,44 @@
+{
+  "Path": {
+    "red": 255,
+    "green": 140,
+    "blue": 0,
+    "alpha": 190
+  },
+  "PathEdge": {
+    "red": 255,
+    "green": 190,
+    "blue": 80,
+    "alpha": 150
+  },
+  "LaneLines": {
+    "red": 190,
+    "green": 90,
+    "blue": 255,
+    "alpha": 255
+  },
+  "LeadMarker": {
+    "red": 255,
+    "green": 200,
+    "blue": 0,
+    "alpha": 255
+  },
+  "RoadEdges": {
+    "red": 120,
+    "green": 60,
+    "blue": 180,
+    "alpha": 255
+  },
+  "Accent": {
+    "red": 255,
+    "green": 140,
+    "blue": 0,
+    "alpha": 255
+  },
+  "Background": {
+    "red": 18,
+    "green": 8,
+    "blue": 28,
+    "alpha": 255
+  }
+}

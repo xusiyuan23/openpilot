@@ -1,9 +1,12 @@
+import time
 import numpy as np
 import pyray as rl
 from dataclasses import dataclass
+from openpilot.common.params import Params
 from openpilot.selfdrive.ui.ui_state import ui_state, UI_BORDER_SIZE
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.widget import Widget
+from openpilot.bluepilot.ui.lib.dm_icon_style import DMIconStyle, PARAM_KEY as DM_ICON_STYLE_PARAM, get_dm_icon_style
 
 # Default 3D coordinates for face keypoints as a NumPy array
 DEFAULT_FACE_KPTS_3D = np.array([
@@ -68,6 +71,11 @@ class DriverStateRenderer(Widget):
 
     # Load the driver face icon
     self.dm_img = gui_app.texture("icons/driver_face.png", IMG_SIZE, IMG_SIZE)
+    # DM icon style (Comma 3X default preserves the original look; Comma 4 draws a tile)
+    self._params = Params()
+    self._dm_style = DMIconStyle.COMMA_3X
+    self._style_ts = 0.0
+    self._refresh_style(force=True)
 
     # Colors
     self.white_color = rl.Color(255, 255, 255, 255)
@@ -78,16 +86,45 @@ class DriverStateRenderer(Widget):
     self.set_visible(lambda: (ui_state.sm.recv_frame['driverStateV2'] > ui_state.started_frame and
                               ui_state.sm.seen['driverMonitoringState']))
 
+  def _refresh_style(self, force: bool = False) -> None:
+    now = time.monotonic()
+    if not force and now - self._style_ts < 1.0:
+      return
+    self._style_ts = now
+    try:
+      self._dm_style = get_dm_icon_style(self._params)
+    except Exception:
+      self._dm_style = DMIconStyle.COMMA_3X
+
+  def _face_texture(self, size: int) -> rl.Texture:
+    if getattr(self, "_face_small", None) is None:
+      self._face_small = gui_app.texture("icons/driver_face.png", size, size)
+    return self._face_small
+
   def _render(self, rect):
+    self._refresh_style()
     # Set opacity based on active state
     opacity = 0.65 if self.is_active else 0.2
+    cx, cy = int(self.position_x), int(self.position_y)
 
-    # Draw background circle
-    rl.draw_circle(int(self.position_x), int(self.position_y), BTN_SIZE // 2, rl.Color(0, 0, 0, 70))
-
-    # Draw face icon
-    icon_pos = rl.Vector2(self.position_x - self.dm_img.width // 2, self.position_y - self.dm_img.height // 2)
-    rl.draw_texture_v(self.dm_img, icon_pos, rl.Color(255, 255, 255, int(255 * opacity)))
+    if self._dm_style == DMIconStyle.COMMA_4:
+      # Comma 4 style: rounded tile with a subtle accent ring and smaller face.
+      tile = IMG_SIZE + 30
+      bg = rl.Color(20, 26, 32, int(170 * (0.4 + 0.6 * opacity)))
+      rl.draw_rectangle_rounded(
+        rl.Rectangle(cx - tile / 2, cy - tile / 2, tile, tile), 0.28, 12, bg)
+      ring = self.engaged_color if ui_state.engaged else self.disengaged_color
+      ring.a = int(200 * opacity)
+      rl.draw_rectangle_rounded_lines_ex(
+        rl.Rectangle(cx - tile / 2, cy - tile / 2, tile, tile), 0.28, 12, 4, ring)
+      face = self._face_texture(IMG_SIZE - 24)
+      rl.draw_texture_v(face, rl.Vector2(cx - face.width // 2, cy - face.height // 2),
+                        rl.Color(255, 255, 255, int(255 * opacity)))
+    else:
+      # Comma 3X style: circular badge with the full-size face icon.
+      rl.draw_circle(cx, cy, BTN_SIZE // 2, rl.Color(0, 0, 0, 70))
+      icon_pos = rl.Vector2(cx - self.dm_img.width // 2, cy - self.dm_img.height // 2)
+      rl.draw_texture_v(self.dm_img, icon_pos, rl.Color(255, 255, 255, int(255 * opacity)))
 
     # Draw face outline
     self.white_color.a = int(255 * opacity)

@@ -22,6 +22,7 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.sunnypilot.selfdrive.controls.lib.nnlc.angle_nnlc import NeuralNetworkLateralControlAngle
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -58,6 +59,9 @@ class Controls(ControlsExt):
     self.LoC = LongControl(self.CP)
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
+    self.angle_nnlc: NeuralNetworkLateralControlAngle | None = None
+    self._angle_nnlc_retry_time = 0.0
+    self._angle_nnlc_last_check = 0.0
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
       self.LaC = LatControlAngle(self.CP, self.CP_SP, self.CI)
     elif self.CP.lateralTuning.which() == 'pid':
@@ -73,8 +77,36 @@ class Controls(ControlsExt):
       device_pose = Pose.from_live_pose(self.sm['livePose'])
       self.calibrated_pose = self.pose_calibrator.build_calibrated_pose(device_pose)
 
+  def _angle_nnlc_retry(self) -> None:
+    """Create/destroy the angle NNLC extension at ~1 Hz, tolerating model errors."""
+    if self.CP.steerControlType != car.CarParams.SteerControlType.angle:
+      return
+    now = time.monotonic()
+    if now - self._angle_nnlc_last_check < 1.0:
+      return
+    self._angle_nnlc_last_check = now
+    try:
+      enabled = self.params.get_bool("NeuralNetworkLateralControl")
+    except Exception:
+      return
+    if not enabled:
+      if self.angle_nnlc is not None:
+        cloudlog.info("angle NNLC disabled")
+      self.angle_nnlc = None
+      return
+    if self.angle_nnlc is not None or now < self._angle_nnlc_retry_time:
+      return
+    try:
+      self.angle_nnlc = NeuralNetworkLateralControlAngle(self.CP, self.CP_SP)
+      cloudlog.info("angle NNLC initialized")
+    except Exception as e:
+      cloudlog.warning(f"angle NNLC init failed, keeping stock angle control: {type(e).__name__}: {e}")
+      self.angle_nnlc = None
+      self._angle_nnlc_retry_time = now + 30.0
+
   def state_control(self):
     CS = self.sm['carState']
+    self._angle_nnlc_retry()
 
     # Update VehicleModel
     lp = self.sm['liveParameters']
@@ -95,6 +127,15 @@ class Controls(ControlsExt):
       self.LaC.extension.update_model_v2(self.sm['modelV2'])
       calculated_lag = self.LaC.extension.lagd_torqued_main(self.CP, self.sm['liveDelay'])
       self.LaC.extension.update_lateral_lag(calculated_lag)
+
+    if self.angle_nnlc is not None:
+      try:
+        self.angle_nnlc.update_model_v2(self.sm['modelV2'])
+        self.angle_nnlc.update_lateral_lag(self.CP.steerActuatorDelay)
+      except Exception as e:
+        cloudlog.warning(f"angle NNLC model update failed, falling back to stock angle control: {type(e).__name__}: {e}")
+        self.angle_nnlc = None
+        self._angle_nnlc_retry_time = time.monotonic() + 30.0
 
     long_plan = self.sm['longitudinalPlan']
     model_v2 = self.sm['modelV2']
@@ -134,9 +175,20 @@ class Controls(ControlsExt):
     new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
 
-    actuators.curvature = self.desired_curvature
+    applied_curvature = self.desired_curvature
+    if self.angle_nnlc is not None:
+      try:
+        applied_curvature = self.angle_nnlc.update(CC.latActive, CS, self.VM, lp, self.desired_curvature, self.calibrated_pose)
+        if not math.isfinite(applied_curvature):
+          raise ValueError("non-finite curvature correction")
+      except Exception as e:
+        cloudlog.warning(f"angle NNLC update failed, falling back to stock angle control: {type(e).__name__}: {e}")
+        self.angle_nnlc = None
+        self._angle_nnlc_retry_time = time.monotonic() + 30.0
+        applied_curvature = self.desired_curvature
+    actuators.curvature = applied_curvature
     steer, steeringAngleDeg, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
-                                                       self.steer_limited_by_controls, self.desired_curvature,
+                                                       self.steer_limited_by_controls, applied_curvature,
                                                        self.calibrated_pose, curvature_limited)  # TODO what if not available
     actuators.torque = float(steer)
     actuators.steeringAngleDeg = float(steeringAngleDeg)

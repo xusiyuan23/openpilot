@@ -49,10 +49,10 @@ def _initialize_neural_network_lateral_control(CI: CarInterfaceBase, CP: structs
   if nnlc_model_name == "MOCK":
     cloudlog.error({"nnlc event": "car doesn't match any Neural Network model"})
 
-  if nnlc_model_name != "MOCK" and CP.steerControlType != structs.CarParams.SteerControlType.angle:
+  if nnlc_model_name != "MOCK":
     enabled = params.get_bool("NeuralNetworkLateralControl")
 
-  if enabled:
+  if enabled and CP.steerControlType != structs.CarParams.SteerControlType.angle:
     CI.configure_torque_tune(CP.carFingerprint, CP.lateralTuning)
 
   CP_SP.neuralNetworkLateralControl.model.path = nnlc_model_path

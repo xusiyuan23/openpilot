@@ -4,6 +4,7 @@ from collections.abc import Callable
 from abc import ABC
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos
 from openpilot.system.ui.lib.text_measure import measure_text_cached
+from openpilot.system.ui.lib import text_render
 from openpilot.system.ui.lib.wrap_text import wrap_text
 from openpilot.system.ui.lib.button import gui_button, ButtonStyle
 from openpilot.system.ui.lib.toggle import Toggle, WIDTH as TOGGLE_WIDTH, HEIGHT as TOGGLE_HEIGHT
@@ -22,7 +23,7 @@ ICON_SIZE = 80
 BUTTON_WIDTH = 250
 BUTTON_HEIGHT = 100
 BUTTON_BORDER_RADIUS = 50
-BUTTON_FONT_SIZE = 35
+BUTTON_FONT_SIZE = 40
 BUTTON_FONT_WEIGHT = FontWeight.MEDIUM
 
 TEXT_PADDING = 20
@@ -47,10 +48,12 @@ class ItemAction(Widget, ABC):
 
 
 class ToggleAction(ItemAction):
-  def __init__(self, initial_state: bool = False, width: int = TOGGLE_WIDTH, enabled: bool | Callable[[], bool] = True):
+  def __init__(self, initial_state: bool = False, width: int = TOGGLE_WIDTH,
+               enabled: bool | Callable[[], bool] = True, callback: Callable | None = None):
     super().__init__(width, enabled)
     self.toggle = Toggle(initial_state=initial_state)
     self.state = initial_state
+    self.callback = callback
 
   def set_touch_valid_callback(self, touch_callback: Callable[[], bool]) -> None:
     super().set_touch_valid_callback(touch_callback)
@@ -59,6 +62,10 @@ class ToggleAction(ItemAction):
   def _render(self, rect: rl.Rectangle) -> bool:
     self.toggle.set_enabled(self.enabled)
     self.toggle.render(rl.Rectangle(rect.x, rect.y + (rect.height - TOGGLE_HEIGHT) / 2, self._rect.width, TOGGLE_HEIGHT))
+    if self.toggle.get_state() != self.state:
+      self.state = self.toggle.get_state()
+      if self.callback:
+        self.callback()
     return False
 
   def set_state(self, state: bool):
@@ -70,17 +77,27 @@ class ToggleAction(ItemAction):
 
 
 class ButtonAction(ItemAction):
+  MAX_BUTTON_WIDTH = 700
+
   def __init__(self, text: str | Callable[[], str], width: int = BUTTON_WIDTH, enabled: bool | Callable[[], bool] = True):
-    super().__init__(width, enabled)
     self._text_source = text
+    super().__init__(width, enabled)
+    self._font = gui_app.font(BUTTON_FONT_WEIGHT)
+    self._rect.width = self.get_width()
 
   @property
   def text(self):
     return _resolve_value(self._text_source, "Error")
 
+  def get_width(self) -> int:
+    text_width = measure_text_cached(self._font, self.text, BUTTON_FONT_SIZE).x
+    return int(max(BUTTON_WIDTH, min(self.MAX_BUTTON_WIDTH, text_width + 60)))
+
   def _render(self, rect: rl.Rectangle) -> bool:
+    width = self.get_width()
+    self._rect.width = width
     return gui_button(
-      rl.Rectangle(rect.x, rect.y + (rect.height - BUTTON_HEIGHT) / 2, BUTTON_WIDTH, BUTTON_HEIGHT),
+      rl.Rectangle(rect.x, rect.y + (rect.height - BUTTON_HEIGHT) / 2, width, BUTTON_HEIGHT),
       self.text,
       border_radius=BUTTON_BORDER_RADIUS,
       font_weight=BUTTON_FONT_WEIGHT,
@@ -105,7 +122,8 @@ class TextAction(ItemAction):
     return _resolve_value(self._text_source, "Error")
 
   def _render(self, rect: rl.Rectangle) -> bool:
-    current_text = self.text
+    current_text = self._display_text()
+    self._rect.width = self.get_width()
     text_size = measure_text_cached(self._font, current_text, ITEM_TEXT_FONT_SIZE)
 
     text_x = rect.x + (rect.width - text_size.x) / 2
@@ -115,7 +133,15 @@ class TextAction(ItemAction):
 
   def get_width(self) -> int:
     text_width = measure_text_cached(self._font, self.text, ITEM_TEXT_FONT_SIZE).x
-    return int(text_width + TEXT_PADDING)
+    return int(min(700, text_width + TEXT_PADDING))
+
+  def _display_text(self) -> str:
+    text = self.text
+    if measure_text_cached(self._font, text, ITEM_TEXT_FONT_SIZE).x <= 700 - TEXT_PADDING:
+      return text
+    while text and measure_text_cached(self._font, text + "...", ITEM_TEXT_FONT_SIZE).x > 700 - TEXT_PADDING:
+      text = text[:-1]
+    return text + "..."
 
 
 class DualButtonAction(ItemAction):
@@ -147,27 +173,34 @@ class DualButtonAction(ItemAction):
 
 
 class MultipleButtonAction(ItemAction):
-  def __init__(self, buttons: list[str], button_width: int, selected_index: int = 0, callback: Callable = None):
-    super().__init__(width=len(buttons) * (button_width + 20), enabled=True)
+  def __init__(self, buttons: list[str], button_width: int, selected_index: int = 0, callback: Callable = None,
+               enabled: bool | Callable[[], bool] = True):
+    super().__init__(width=len(buttons) * (button_width + 20), enabled=enabled)
     self.buttons = buttons
     self.button_width = button_width
     self.selected_button = selected_index
     self.callback = callback
     self._font = gui_app.font(FontWeight.MEDIUM)
+    self._pressed_button = -1
 
   def _render(self, rect: rl.Rectangle) -> bool:
     spacing = 20
     button_y = rect.y + (rect.height - BUTTON_HEIGHT) / 2
     clicked = -1
+    mouse_pos = rl.get_mouse_position()
+    mouse_down = rl.is_mouse_button_down(rl.MouseButton.MOUSE_BUTTON_LEFT)
+    is_enabled = self.enabled
 
     for i, text in enumerate(self.buttons):
       button_x = rect.x + i * (self.button_width + spacing)
       button_rect = rl.Rectangle(button_x, button_y, self.button_width, BUTTON_HEIGHT)
 
-      # Check button state
-      mouse_pos = rl.get_mouse_position()
-      is_hovered = rl.check_collision_point_rec(mouse_pos, button_rect)
-      is_pressed = is_hovered and rl.is_mouse_button_down(rl.MouseButton.MOUSE_BUTTON_LEFT) and self._is_pressed
+      if is_enabled and gui_app.pressed_in(button_rect):
+        self._pressed_button = i
+      if not mouse_down:
+        self._pressed_button = -1
+
+      is_pressed = is_enabled and self._pressed_button == i and rl.check_collision_point_rec(mouse_pos, button_rect)
       is_selected = i == self.selected_button
 
       # Button colors
@@ -178,6 +211,11 @@ class MultipleButtonAction(ItemAction):
       else:
         bg_color = rl.Color(57, 57, 57, 255)  # Gray
 
+      text_color = rl.Color(228, 228, 228, 255)
+      if not is_enabled:
+        bg_color = rl.Color(45, 45, 45, 255)
+        text_color = rl.Color(128, 128, 128, 255)
+
       # Draw button
       rl.draw_rectangle_rounded(button_rect, 1.0, 20, bg_color)
 
@@ -185,14 +223,15 @@ class MultipleButtonAction(ItemAction):
       text_size = measure_text_cached(self._font, text, 40)
       text_x = button_x + (self.button_width - text_size.x) / 2
       text_y = button_y + (BUTTON_HEIGHT - text_size.y) / 2
-      rl.draw_text_ex(self._font, text, rl.Vector2(text_x, text_y), 40, 0, rl.Color(228, 228, 228, 255))
+      rl.draw_text_ex(self._font, text, rl.Vector2(text_x, text_y), 40, 0, text_color)
 
-      # Handle click
-      if is_hovered and rl.is_mouse_button_released(rl.MouseButton.MOUSE_BUTTON_LEFT) and self._is_pressed:
+      # Handle click (event-driven; drags are suppressed by the scroller)
+      if is_enabled and gui_app.clicked_in(button_rect):
         clicked = i
 
     if clicked >= 0:
       self.selected_button = clicked
+      self._pressed_button = -1
       if self.callback:
         self.callback(clicked)
       return True
@@ -245,6 +284,22 @@ class ListItem(Widget):
       content_width = self.get_content_width(int(self._rect.width - ITEM_PADDING * 2))
       self._rect.height = self.get_item_height(self._font, content_width)
 
+  def _fit_title(self, available_width: int) -> tuple[str, rl.Vector2]:
+    """Elide the title with '...' so it never overlaps a right-side action."""
+    title = self.title
+    text_size = measure_text_cached(self._font, title, ITEM_TEXT_FONT_SIZE)
+    if available_width <= 0 or text_size.x <= available_width:
+      return title, text_size
+    lo, hi = 0, len(title)
+    while lo < hi:
+      mid = (lo + hi + 1) // 2
+      if measure_text_cached(self._font, title[:mid] + "...", ITEM_TEXT_FONT_SIZE).x <= available_width:
+        lo = mid
+      else:
+        hi = mid - 1
+    fitted = (title[:lo] + "...") if lo > 0 else "..."
+    return fitted, measure_text_cached(self._font, fitted, ITEM_TEXT_FONT_SIZE)
+
   def _render(self, _):
     if not self.is_visible:
       return
@@ -265,10 +320,15 @@ class ListItem(Widget):
         rl.draw_texture(icon_texture, int(content_x), int(self._rect.y + (ITEM_BASE_HEIGHT - icon_texture.width) // 2), rl.WHITE)
         text_x += ICON_SIZE + ITEM_PADDING
 
-      # Draw main text
-      text_size = measure_text_cached(self._font, self.title, ITEM_TEXT_FONT_SIZE)
+      # Draw main text, keeping clear of the right-side action
+      title_max_width = self._rect.width - (text_x - self._rect.x) - ITEM_PADDING
+      if self.action_item:
+        right_rect = self.get_right_item_rect(self._rect)
+        if right_rect.width > 0:
+          title_max_width = min(title_max_width, right_rect.x - RIGHT_ITEM_PADDING - text_x)
+      display_title, text_size = self._fit_title(int(title_max_width))
       item_y = self._rect.y + (ITEM_BASE_HEIGHT - text_size.y) // 2
-      rl.draw_text_ex(self._font, self.title, rl.Vector2(text_x, item_y), ITEM_TEXT_FONT_SIZE, 0, ITEM_TEXT_COLOR)
+      rl.draw_text_ex(self._font, display_title, rl.Vector2(text_x, item_y), ITEM_TEXT_FONT_SIZE, 0, ITEM_TEXT_COLOR)
 
     # Draw description if visible
     current_description = self.get_description()
@@ -310,7 +370,7 @@ class ListItem(Widget):
 
         wrapped_lines = wrap_text(font, current_description, ITEM_DESC_FONT_SIZE, max_width)
         self._wrapped_description = "\n".join(wrapped_lines)
-        self._description_height = len(wrapped_lines) * ITEM_DESC_FONT_SIZE + 10
+        self._description_height = len(wrapped_lines) * text_render.scaled_size(ITEM_DESC_FONT_SIZE) + 10
       return ITEM_BASE_HEIGHT + self._description_height - (ITEM_BASE_HEIGHT - ITEM_DESC_V_OFFSET) + ITEM_PADDING
     return ITEM_BASE_HEIGHT
 
@@ -340,14 +400,14 @@ def simple_item(title: str, callback: Callable | None = None) -> ListItem:
 
 def toggle_item(title: str, description: str | Callable[[], str] | None = None, initial_state: bool = False,
                 callback: Callable | None = None, icon: str = "", enabled: bool | Callable[[], bool] = True) -> ListItem:
-  action = ToggleAction(initial_state=initial_state, enabled=enabled)
-  return ListItem(title=title, description=description, action_item=action, icon=icon, callback=callback)
+  action = ToggleAction(initial_state=initial_state, enabled=enabled, callback=callback)
+  return ListItem(title=title, description=description, action_item=action, icon=icon)
 
 
 def button_item(title: str, button_text: str | Callable[[], str], description: str | Callable[[], str] | None = None,
-                callback: Callable | None = None, enabled: bool | Callable[[], bool] = True) -> ListItem:
+                callback: Callable | None = None, enabled: bool | Callable[[], bool] = True, icon: str = "") -> ListItem:
   action = ButtonAction(text=button_text, enabled=enabled)
-  return ListItem(title=title, description=description, action_item=action, callback=callback)
+  return ListItem(title=title, description=description, action_item=action, callback=callback, icon=icon)
 
 
 def text_item(title: str, value: str | Callable[[], str], description: str | Callable[[], str] | None = None,
@@ -363,6 +423,7 @@ def dual_button_item(left_text: str, right_text: str, left_callback: Callable = 
 
 
 def multiple_button_item(title: str, description: str, buttons: list[str], selected_index: int,
-                         button_width: int = BUTTON_WIDTH, callback: Callable = None, icon: str = ""):
-  action = MultipleButtonAction(buttons, button_width, selected_index, callback=callback)
+                         button_width: int = BUTTON_WIDTH, callback: Callable = None, icon: str = "",
+                         enabled: bool | Callable[[], bool] = True):
+  action = MultipleButtonAction(buttons, button_width, selected_index, callback=callback, enabled=enabled)
   return ListItem(title=title, description=description, icon=icon, action_item=action)

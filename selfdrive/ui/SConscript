@@ -1,4 +1,12 @@
 import json
+import os
+
+# BluePilot: when the Python raylib UI is enabled, skip the legacy Qt UI build.
+# The Qt C++ sources are absent in bp-4.0 (only the prebuilt binary is tracked),
+# so SConscript would otherwise fail on 78 missing source files.
+if os.getenv('BP_RAYLIB_UI') is not None:
+  Return()
+
 Import('env', 'qt_env', 'arch', 'common', 'messaging', 'visionipc', 'transformations')
 
 base_libs = [common, messaging, visionipc, transformations,

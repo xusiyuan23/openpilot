@@ -25,8 +25,8 @@ from collections.abc import Callable
 import requests
 from requests.adapters import HTTPAdapter, DEFAULT_POOLBLOCK
 from jsonrpc import JSONRPCResponseManager, dispatcher
-from websocket import (ABNF, WebSocket, WebSocketException, WebSocketTimeoutException,
-                       create_connection)
+from websocket import (ABNF, WebSocket, WebSocketConnectionClosedException, WebSocketException,
+                       WebSocketTimeoutException, create_connection)
 
 import cereal.messaging as messaging
 from cereal import log
@@ -49,6 +49,9 @@ LOCAL_PORT_WHITELIST = {22, }  # SSH
 LOG_ATTR_NAME = 'user.upload'
 LOG_ATTR_VALUE_MAX_UNIX_TIME = int.to_bytes(2147483647, 4, sys.byteorder)
 RECONNECT_TIMEOUT_S = 70
+# A connection that drops sooner than this is treated as a failed attempt so retries back off
+# instead of spinning on TLS handshakes (e.g. when a firewall or upstream closes the socket).
+MIN_HEALTHY_SESSION_S = 30.0
 
 RETRY_DELAY = 10  # seconds
 MAX_RETRY_COUNT = 30  # Try for at most 5 minutes if upload fails immediately
@@ -568,6 +571,11 @@ def getSshAuthorizedKeys() -> str:
 def getGithubUsername() -> str:
   return Params().get("GithubUsername", encoding='utf8') or ''
 
+
+@dispatcher.add_method
+def getFirehoseMode() -> bool:
+  return not Params().get_bool("DisableFirehoseMode")
+
 @dispatcher.add_method
 def getSimInfo():
   return HARDWARE.get_sim_info()
@@ -836,6 +844,9 @@ def ws_recv(ws: WebSocket, end_event: threading.Event) -> None:
       if ns_since_last_ping > RECONNECT_TIMEOUT_S * 1e9:
         cloudlog.exception("athenad.ws_recv.timeout")
         end_event.set()
+    except WebSocketConnectionClosedException:
+      cloudlog.warning("athenad.ws_recv.closed")
+      end_event.set()
     except Exception:
       cloudlog.exception("athenad.ws_recv.exception")
       end_event.set()
@@ -855,6 +866,9 @@ def ws_send(ws: WebSocket, end_event: threading.Event) -> None:
         ws.send_frame(ABNF.create_frame(frame, opcode, last))
     except queue.Empty:
       pass
+    except (WebSocketException, ConnectionError, OSError) as e:
+      cloudlog.warning(f"athenad.ws_send.closed: {e}")
+      end_event.set()
     except Exception:
       cloudlog.exception("athenad.ws_send.exception")
       end_event.set()
@@ -885,7 +899,7 @@ def ws_manage(ws: WebSocket, end_event: threading.Event) -> None:
 
 
 def backoff(retries: int) -> int:
-  return random.randrange(0, min(128, int(2 ** retries)))
+  return random.randrange(0, min(128, int(2 ** min(retries, 7))))
 
 
 def main(exit_event: threading.Event = None):
@@ -917,12 +931,18 @@ def main(exit_event: threading.Event = None):
                      duration=time.monotonic() - conn_start)
       conn_start = None
 
-      conn_retries = 0
       cur_upload_items.clear()
+      connected_at = time.monotonic()
 
       handle_long_poll(ws, exit_event)
-
+      session_duration = time.monotonic() - connected_at
       ws.close()
+
+      if session_duration >= MIN_HEALTHY_SESSION_S:
+        conn_retries = 0
+      else:
+        conn_retries += 1
+        cloudlog.warning(f"athenad.main.short_session duration={session_duration:.2f} retries={conn_retries}")
     except (KeyboardInterrupt, SystemExit):
       break
     except (ConnectionError, TimeoutError, WebSocketException):

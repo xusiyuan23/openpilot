@@ -2,7 +2,9 @@ import pyray as rl
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.button import gui_button, ButtonStyle
 from openpilot.system.ui.lib.label import gui_text_box
+from openpilot.system.ui.lib.text_render import scaled_size
 from openpilot.system.ui.lib.widget import DialogResult
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 DIALOG_WIDTH = 1520
 DIALOG_HEIGHT = 600
@@ -10,9 +12,14 @@ BUTTON_HEIGHT = 160
 MARGIN = 50
 TEXT_AREA_HEIGHT_REDUCTION = 200
 BACKGROUND_COLOR = rl.Color(27, 27, 27, 255)
+MESSAGE_FONT_SIZE = 55
+BUTTON_FONT_SIZE = 55
 
 
 def confirm_dialog(message: str, confirm_text: str, cancel_text: str = "Cancel") -> DialogResult:
+  message = tr(message)
+  confirm_text = tr(confirm_text)
+  cancel_text = tr(cancel_text) if cancel_text else ""
   dialog_x = (gui_app.width - DIALOG_WIDTH) / 2
   dialog_y = (gui_app.height - DIALOG_HEIGHT) / 2
   dialog_rect = rl.Rectangle(dialog_x, dialog_y, DIALOG_WIDTH, DIALOG_HEIGHT)
@@ -34,7 +41,7 @@ def confirm_dialog(message: str, confirm_text: str, cancel_text: str = "Cancel")
   gui_text_box(
     text_rect,
     message,
-    font_size=70,
+    font_size=scaled_size(MESSAGE_FONT_SIZE),
     alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER,
     alignment_vertical=rl.GuiTextAlignmentVertical.TEXT_ALIGN_MIDDLE,
     font_weight=FontWeight.BOLD,
@@ -51,14 +58,14 @@ def confirm_dialog(message: str, confirm_text: str, cancel_text: str = "Cancel")
 
   # Check for button clicks
   if cancel_text:
-    if gui_button(yes_button, confirm_text, button_style=ButtonStyle.PRIMARY):
+    if gui_button(yes_button, confirm_text, font_size=BUTTON_FONT_SIZE, button_style=ButtonStyle.PRIMARY):
       result = DialogResult.CONFIRM
-    if gui_button(no_button, cancel_text):
+    if gui_button(no_button, cancel_text, font_size=BUTTON_FONT_SIZE):
       result = DialogResult.CANCEL
   else:
     centered_button_x = dialog_rect.x + (dialog_rect.width - button_width) / 2
     centered_yes_button = rl.Rectangle(centered_button_x, button_y, button_width, BUTTON_HEIGHT)
-    if gui_button(centered_yes_button, confirm_text, button_style=ButtonStyle.PRIMARY):
+    if gui_button(centered_yes_button, confirm_text, font_size=BUTTON_FONT_SIZE, button_style=ButtonStyle.PRIMARY):
       result = DialogResult.CONFIRM
 
   return result

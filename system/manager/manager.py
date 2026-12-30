@@ -13,6 +13,7 @@ from openpilot.common.text_window import TextWindow
 from openpilot.system.hardware import HARDWARE
 from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
 from openpilot.system.manager.process import ensure_running
+from openpilot.system.manager.bp_resources import init_background_policy
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
 from openpilot.common.swaglog import cloudlog, add_file_handler
@@ -170,6 +171,10 @@ def manager_thread() -> None:
   cloudlog.bind(daemon="manager")
   cloudlog.info("manager start")
   cloudlog.info({"environ": os.environ})
+
+  # BluePilot: set up the optional background-helper cgroup once for the manager
+  # and all children forked from it. BLOCK still decides which processes run.
+  init_background_policy()
 
   params = Params()
 

@@ -3,9 +3,11 @@ from openpilot.selfdrive.ui.lib.prime_state import PrimeType
 from openpilot.selfdrive.ui.widgets.pairing_dialog import PairingDialog
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
+from openpilot.system.ui.lib import text_render
 from openpilot.system.ui.lib.button import gui_button, ButtonStyle
 from openpilot.system.ui.lib.wrap_text import wrap_text
 from openpilot.system.ui.lib.widget import Widget
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 
 class SetupWidget(Widget):
@@ -34,19 +36,19 @@ class SetupWidget(Widget):
 
     # Title
     font = gui_app.font(FontWeight.BOLD)
-    rl.draw_text_ex(font, "Finish Setup", rl.Vector2(x, y), 75, 0, rl.WHITE)
+    rl.draw_text_ex(font, tr("Finish Setup"), rl.Vector2(x, y), 75, 0, rl.WHITE)
     y += 113  # 75 + 38 spacing
 
     # Description
-    desc = "Pair your device with comma connect (connect.comma.ai) and claim your comma prime offer."
+    desc = tr("Pair your device with comma connect (connect.comma.ai) and claim your comma prime offer.")
     light_font = gui_app.font(FontWeight.LIGHT)
     wrapped = wrap_text(light_font, desc, 50, int(w))
     for line in wrapped:
       rl.draw_text_ex(light_font, line, rl.Vector2(x, y), 50, 0, rl.WHITE)
-      y += 50
+      y += text_render.scaled_size(50)
 
     button_rect = rl.Rectangle(x, y + 50, w, 128)
-    if gui_button(button_rect, "Pair device", button_style=ButtonStyle.PRIMARY):
+    if gui_button(button_rect, tr("Pair device"), button_style=ButtonStyle.PRIMARY):
       self._show_pairing()
 
   def _render_firehose_prompt(self, rect: rl.Rectangle):
@@ -62,25 +64,25 @@ class SetupWidget(Widget):
 
     # Title with fire emojis
     title_font = gui_app.font(FontWeight.MEDIUM)
-    title_text = "Firehose Mode"
+    title_text = tr("Firehose Mode")
     rl.draw_text_ex(title_font, title_text, rl.Vector2(x, y), 64, 0, rl.WHITE)
     y += 64 + spacing
 
     # Description
     desc_font = gui_app.font(FontWeight.NORMAL)
-    desc_text = "Maximize your training data uploads to improve openpilot's driving models."
+    desc_text = tr("Maximize your training data uploads to improve openpilot's driving models.")
     wrapped_desc = wrap_text(desc_font, desc_text, 40, int(w))
 
     for line in wrapped_desc:
       rl.draw_text_ex(desc_font, line, rl.Vector2(x, y), 40, 0, rl.WHITE)
-      y += 40
+      y += text_render.scaled_size(40)
 
     y += spacing
 
     # Open button
     button_height = 48 + 64  # font size + padding
     button_rect = rl.Rectangle(x, y, w, button_height)
-    if gui_button(button_rect, "Open", button_style=ButtonStyle.PRIMARY):
+    if gui_button(button_rect, tr("Open"), button_style=ButtonStyle.PRIMARY):
       if self._open_settings_callback:
         self._open_settings_callback()
 

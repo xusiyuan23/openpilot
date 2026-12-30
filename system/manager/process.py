@@ -17,12 +17,23 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.watchdog import WATCHDOG_FN
+from openpilot.system.manager.bp_resources import apply_background_policy
 
 ENABLE_WATCHDOG = os.getenv("NO_WATCHDOG") is None
+
+# Backoff for processes that exit on their own (crash, kill): avoid a tight
+# restart/log loop while still bringing a dead UI/daemon back quickly.
+RESTART_BACKOFF_MIN_S = 2.0
+RESTART_BACKOFF_MAX_S = 30.0
+RESTART_STABLE_S = 60.0
 
 
 def launcher(proc: str, name: str) -> None:
   try:
+    # Apply the BluePilot background resource policy before importing/starting
+    # the daemon. No-op for core driving/UI processes (see bp_resources.py).
+    apply_background_policy(name)
+
     # import the process
     mod = importlib.import_module(proc)
 
@@ -49,10 +60,18 @@ def launcher(proc: str, name: str) -> None:
 
 def nativelauncher(pargs: list[str], cwd: str, name: str) -> None:
   os.environ['MANAGER_DAEMON'] = name
+  apply_background_policy(name)
 
   # exec the process
   os.chdir(cwd)
   os.execvp(pargs[0], pargs)
+
+
+def _daemon_preexec(name: str) -> Callable[[], None]:
+  def _preexec() -> None:
+    os.setpgrp()
+    apply_background_policy(name)
+  return _preexec
 
 
 def join_process(process: Process, timeout: float) -> None:
@@ -75,6 +94,9 @@ class ManagerProcess(ABC):
   watchdog_max_dt: int | None = None
   watchdog_seen = False
   shutting_down = False
+  _started_at = 0.0
+  _next_start_time = 0.0
+  _restart_delay = 0.0
 
   @abstractmethod
   def prepare(self) -> None:
@@ -87,6 +109,25 @@ class ManagerProcess(ABC):
   def restart(self) -> None:
     self.stop(sig=signal.SIGKILL)
     self.start()
+
+  def _note_exit(self, exitcode: int | None) -> None:
+    now = time.monotonic()
+    run_time = now - self._started_at if self._started_at else 0.0
+    if run_time >= RESTART_STABLE_S:
+      self._restart_delay = 0.0
+      delay = 0.0
+    else:
+      delay = RESTART_BACKOFF_MIN_S if self._restart_delay <= 0.0 else min(RESTART_BACKOFF_MAX_S, self._restart_delay * 2.0)
+      self._restart_delay = delay
+    self._next_start_time = now + delay
+    if delay > 0.0:
+      cloudlog.warning(f"{self.name} exited with {exitcode}, restarting in {delay:.1f}s")
+    else:
+      cloudlog.warning(f"{self.name} exited with {exitcode}, restarting")
+
+  def _mark_started(self) -> None:
+    self._started_at = time.monotonic()
+    self._next_start_time = 0.0
 
   def check_watchdog(self, started: bool) -> None:
     if self.watchdog_max_dt is None or self.proc is None:
@@ -110,6 +151,9 @@ class ManagerProcess(ABC):
 
   def stop(self, retry: bool = True, block: bool = True, sig: signal.Signals = None) -> int | None:
     if self.proc is None:
+      self._started_at = 0.0
+      self._next_start_time = 0.0
+      self._restart_delay = 0.0
       return None
 
     if self.proc.exitcode is None:
@@ -137,6 +181,9 @@ class ManagerProcess(ABC):
     if self.proc.exitcode is not None:
       self.shutting_down = False
       self.proc = None
+      self._started_at = 0.0
+      self._next_start_time = 0.0
+      self._restart_delay = 0.0
 
     return ret
 
@@ -186,12 +233,22 @@ class NativeProcess(ManagerProcess):
       self.stop()
 
     if self.proc is not None:
+      if self.proc.is_alive():
+        return
+      # Process exited on its own (crash/kill): reap it and restart with backoff.
+      self.proc.join(timeout=0.1)
+      exitcode = self.proc.exitcode
+      self.proc = None
+      self._note_exit(exitcode)
+
+    if time.monotonic() < self._next_start_time:
       return
 
     cwd = os.path.join(BASEDIR, self.cwd)
     cloudlog.info(f"starting process {self.name}")
     self.proc = Process(name=self.name, target=self.launcher, args=(self.cmdline, cwd, self.name))
     self.proc.start()
+    self._mark_started()
     self.watchdog_seen = False
     self.shutting_down = False
 
@@ -217,6 +274,16 @@ class PythonProcess(ManagerProcess):
       self.stop()
 
     if self.proc is not None:
+      if self.proc.is_alive():
+        return
+      # Process exited on its own (crash/kill): reap it and restart with backoff
+      # so a dead UI/daemon is brought back without a tight crash/log loop.
+      self.proc.join(timeout=0.1)
+      exitcode = self.proc.exitcode
+      self.proc = None
+      self._note_exit(exitcode)
+
+    if time.monotonic() < self._next_start_time:
       return
 
     # TODO: this is just a workaround for this tinygrad check:
@@ -226,6 +293,7 @@ class PythonProcess(ManagerProcess):
     cloudlog.info(f"starting python {self.module}")
     self.proc = Process(name=name, target=self.launcher, args=(self.module, self.name))
     self.proc.start()
+    self._mark_started()
     self.watchdog_seen = False
     self.shutting_down = False
 
@@ -268,7 +336,7 @@ class DaemonProcess(ManagerProcess):
                                stdin=open('/dev/null'),
                                stdout=open('/dev/null', 'w'),
                                stderr=open('/dev/null', 'w'),
-                               preexec_fn=os.setpgrp)
+                               preexec_fn=_daemon_preexec(self.name))
 
     self.params.put(self.param_name, str(proc.pid))
 

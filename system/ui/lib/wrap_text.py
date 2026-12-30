@@ -1,6 +1,11 @@
 import pyray as rl
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
+# Word wrapping is pure but expensive (many text measurements); it used to run
+# every frame for every visible description. Cache results per font/text/size.
+_WRAP_CACHE: dict[tuple[int, str, int, int], list[str]] = {}
+_WRAP_CACHE_MAX = 512
+
 
 def _break_long_word(font: rl.Font, word: str, font_size: int, max_width: int) -> list[str]:
   if not word:
@@ -40,6 +45,19 @@ def wrap_text(font: rl.Font, text: str, font_size: int, max_width: int) -> list[
   if not text or max_width <= 0:
     return []
 
+  key = (font.texture.id, text, font_size, max_width)
+  cached = _WRAP_CACHE.get(key)
+  if cached is not None:
+    return cached
+
+  lines = _wrap_text_uncached(font, text, font_size, max_width)
+  if len(_WRAP_CACHE) >= _WRAP_CACHE_MAX:
+    _WRAP_CACHE.clear()
+  _WRAP_CACHE[key] = lines
+  return lines
+
+
+def _wrap_text_uncached(font: rl.Font, text: str, font_size: int, max_width: int) -> list[str]:
   # Split text by newlines first to preserve explicit line breaks
   paragraphs = text.split('\n')
   all_lines: list[str] = []

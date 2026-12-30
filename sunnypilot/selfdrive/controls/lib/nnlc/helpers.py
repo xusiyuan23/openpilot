@@ -61,7 +61,14 @@ def get_nn_model_path(CP: structs.CarParams) -> tuple[str, str, bool]:
       exact_match = False
 
   if CP.steerControlType == structs.CarParams.SteerControlType.angle:
-    model_path = MOCK_MODEL_PATH
+    # Angle-steering platforms normally cannot use the torque NNLC models. Ford platforms use a
+    # curvature-based NNLC model instead (same JSON layout, output interpreted as curvature delta),
+    # so allow a matching FORD_* model and keep MOCK for everything else.
+    resolved_name = os.path.splitext(os.path.basename(model_path))[0]
+    is_ford_angle_model = (car_fingerprint.startswith("FORD_") and resolved_name.startswith("FORD_") and
+                           max_similarity >= 0.99)
+    if not is_ford_angle_model:
+      model_path = MOCK_MODEL_PATH
 
   model_name = os.path.splitext(os.path.basename(model_path))[0]
 

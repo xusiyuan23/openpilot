@@ -6,6 +6,7 @@ from openpilot.system.ui.lib.button import ButtonStyle, gui_button
 from openpilot.system.ui.lib.inputbox import InputBox
 from openpilot.system.ui.lib.label import gui_label
 from openpilot.system.ui.lib.widget import Widget
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 KEY_FONT_SIZE = 96
 DOUBLE_CLICK_THRESHOLD = 0.5  # seconds
@@ -99,9 +100,9 @@ class Keyboard(Widget):
 
   def _render(self, rect: rl.Rectangle):
     rect = rl.Rectangle(rect.x + CONTENT_MARGIN, rect.y + CONTENT_MARGIN, rect.width - 2 * CONTENT_MARGIN, rect.height - 2 * CONTENT_MARGIN)
-    gui_label(rl.Rectangle(rect.x, rect.y, rect.width, 95), self._title, 90, font_weight=FontWeight.BOLD)
-    gui_label(rl.Rectangle(rect.x, rect.y + 95, rect.width, 60), self._sub_title, 55, font_weight=FontWeight.NORMAL)
-    if gui_button(rl.Rectangle(rect.x + rect.width - 386, rect.y, 386, 125), "Cancel"):
+    gui_label(rl.Rectangle(rect.x, rect.y, rect.width, 95), tr(self._title), 90, font_weight=FontWeight.BOLD)
+    gui_label(rl.Rectangle(rect.x, rect.y + 95, rect.width, 60), tr(self._sub_title), 55, font_weight=FontWeight.NORMAL)
+    if gui_button(rl.Rectangle(rect.x + rect.width - 386, rect.y, 386, 125), tr("Cancel"), font_size=55):
       self.clear()
       return 0
 
@@ -111,7 +112,9 @@ class Keyboard(Widget):
     self._render_input_area(input_box_rect)
 
     # Process backspace key repeat if it's held down
-    if not rl.is_mouse_button_down(rl.MouseButton.MOUSE_BUTTON_LEFT):
+    if any(ev.left_released for ev in gui_app.mouse_events):
+      self._backspace_pressed = False
+    elif not gui_app.mouse_events and not rl.is_mouse_button_down(rl.MouseButton.MOUSE_BUTTON_LEFT):
       self._backspace_pressed = False
 
     if self._backspace_pressed:
@@ -149,14 +152,10 @@ class Keyboard(Widget):
         result = -1
 
         # Check for backspace key press-and-hold
-        mouse_pos = rl.get_mouse_position()
-        mouse_over_key = rl.check_collision_point_rec(mouse_pos, key_rect)
-
-        if key == BACKSPACE_KEY and mouse_over_key:
-          if rl.is_mouse_button_pressed(rl.MouseButton.MOUSE_BUTTON_LEFT):
-            self._backspace_pressed = True
-            self._backspace_press_time = time.monotonic()
-            self._backspace_last_repeat = time.monotonic()
+        if key == BACKSPACE_KEY and gui_app.pressed_in(key_rect):
+          self._backspace_pressed = True
+          self._backspace_press_time = time.monotonic()
+          self._backspace_last_repeat = time.monotonic()
 
         if key in self._key_icons:
           if key == SHIFT_ACTIVE_KEY and self._caps_lock:
@@ -189,9 +188,7 @@ class Keyboard(Widget):
       rl.draw_texture_v(eye_texture, rl.Vector2(eye_x, eye_y), rl.WHITE)
 
       # Handle click on eye icon
-      if rl.is_mouse_button_pressed(rl.MouseButton.MOUSE_BUTTON_LEFT) and rl.check_collision_point_rec(
-        rl.get_mouse_position(), eye_rect
-      ):
+      if gui_app.pressed_in(eye_rect):
         self._password_mode = not self._password_mode
     else:
       self._input_box.render(input_rect)

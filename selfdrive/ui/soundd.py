@@ -15,6 +15,16 @@ from openpilot.system import micd
 
 from openpilot.selfdrive.ui.sunnypilot.quiet_mode import QuietMode
 
+try:
+  from openpilot.bluepilot.ui.lib.custom_sound import (
+    CustomSoundSelection,
+    get_custom_sound_selection,
+    synth_custom_sounds,
+  )
+  _HAVE_CUSTOM_SOUNDS = True
+except Exception:
+  _HAVE_CUSTOM_SOUNDS = False
+
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
@@ -57,6 +67,14 @@ class Soundd(QuietMode):
     super().__init__()
 
     self.load_sounds()
+    self._params = None
+    self._custom_ts = 0.0
+    self._custom_applied: tuple[bool, object] | None = None
+    self._stock_sounds = {
+      AudibleAlert.engage: self.loaded_sounds[AudibleAlert.engage],
+      AudibleAlert.disengage: self.loaded_sounds[AudibleAlert.disengage],
+    }
+    self._refresh_custom_sounds(force=True)
 
     self.current_alert = AudibleAlert.none
     self.current_volume = MIN_VOLUME
@@ -80,6 +98,50 @@ class Soundd(QuietMode):
 
         length = wavefile.getnframes()
         self.loaded_sounds[sound] = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
+
+  def _refresh_custom_sounds(self, force: bool = False) -> None:
+    """Swap engage/disengage samples for the selected synthetic pack (1 Hz)."""
+    now = time.monotonic()
+    if not force and now - self._custom_ts < 1.0:
+      return
+    self._custom_ts = now
+    if self._params is None:
+      try:
+        from openpilot.common.params import Params
+        self._params = Params()
+      except Exception:
+        self._params = False
+    params = self._params or None
+    enabled = False
+    selection = CustomSoundSelection.COMMA_4 if _HAVE_CUSTOM_SOUNDS else None
+    if params is not None and _HAVE_CUSTOM_SOUNDS:
+      try:
+        enabled = bool(params.get_bool("BPUseCustomSounds"))
+      except Exception:
+        enabled = False
+      if enabled:
+        try:
+          selection = get_custom_sound_selection(params)
+        except Exception:
+          selection = CustomSoundSelection.COMMA_4
+    state = (enabled, selection if enabled else None)
+    if not force and state == self._custom_applied:
+      return
+    self._custom_applied = state
+    if enabled and _HAVE_CUSTOM_SOUNDS:
+      try:
+        data = synth_custom_sounds(selection, SAMPLE_RATE)
+        self.loaded_sounds[AudibleAlert.engage] = data["engage"]
+        self.loaded_sounds[AudibleAlert.disengage] = data["disengage"]
+      except Exception as e:
+        cloudlog.warning(f"custom sound synthesis failed, keeping stock: {e}")
+        self._restore_stock_sounds()
+    else:
+      self._restore_stock_sounds()
+
+  def _restore_stock_sounds(self) -> None:
+    self.loaded_sounds[AudibleAlert.engage] = self._stock_sounds[AudibleAlert.engage]
+    self.loaded_sounds[AudibleAlert.disengage] = self._stock_sounds[AudibleAlert.disengage]
 
   def get_sound_data(self, frames): # get "frames" worth of data from the current alert sound, looping when required
 
@@ -149,6 +211,7 @@ class Soundd(QuietMode):
         sm.update(0)
 
         self.load_param()
+        self._refresh_custom_sounds()
 
         if sm.updated['soundPressure'] and self.current_alert == AudibleAlert.none: # only update volume filter when not playing alert
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)

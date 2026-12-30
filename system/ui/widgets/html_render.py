@@ -4,10 +4,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 from openpilot.system.ui.lib.application import gui_app, FontWeight
+from openpilot.system.ui.lib import text_render
 from openpilot.system.ui.lib.wrap_text import wrap_text
 from openpilot.system.ui.lib.scroll_panel import GuiScrollPanel
 from openpilot.system.ui.lib.widget import Widget, DialogResult
 from openpilot.system.ui.lib.button import gui_button, ButtonStyle
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 
 class ElementType(Enum):
@@ -35,6 +37,7 @@ class HtmlElement:
 
 class HtmlRenderer(Widget):
   def __init__(self, file_path: str):
+    super().__init__()
     self.elements: list[HtmlElement] = []
     self._normal_font = gui_app.font(FontWeight.NORMAL)
     self._bold_font = gui_app.font(FontWeight.BOLD)
@@ -125,7 +128,7 @@ class HtmlRenderer(Widget):
     button_x = content_rect.x + (content_rect.width - button_width) / 2
     button_y = content_rect.y + content_rect.height - button_height
     button_rect = rl.Rectangle(button_x, button_y, button_width, button_height)
-    if gui_button(button_rect, "OK", button_style=ButtonStyle.PRIMARY) == 1:
+    if gui_button(button_rect, tr("OK"), button_style=ButtonStyle.PRIMARY) == 1:
       return DialogResult.CONFIRM
 
     return DialogResult.NO_ACTION
@@ -149,8 +152,9 @@ class HtmlRenderer(Widget):
         wrapped_lines = wrap_text(font, element.content, element.font_size, int(content_width))
 
         for line in wrapped_lines:
+          line_height = text_render.scaled_size(element.font_size) * element.line_height
           if current_y < rect.y - element.font_size:
-            current_y += element.font_size * element.line_height
+            current_y += line_height
             continue
 
           if current_y > rect.y + rect.height:
@@ -158,7 +162,7 @@ class HtmlRenderer(Widget):
 
           rl.draw_text_ex(font, line, rl.Vector2(rect.x + padding, current_y), element.font_size, 0, rl.WHITE)
 
-          current_y += element.font_size * element.line_height
+          current_y += line_height
 
       # Apply bottom margin
       current_y += element.margin_bottom
@@ -182,7 +186,7 @@ class HtmlRenderer(Widget):
         wrapped_lines = wrap_text(font, element.content, element.font_size, int(usable_width))
 
         for _ in wrapped_lines:
-          total_height += element.font_size * element.line_height
+          total_height += text_render.scaled_size(element.font_size) * element.line_height
 
       total_height += element.margin_bottom
 

@@ -118,8 +118,7 @@ class CarState(CarStateBase, MadsCarState):
     ret.cruiseState.standstill = cp.vl["EngBrakeData"]["AccStopMde_D_Rq"] == 3
     ret.accFaulted = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (1, 2)
 
-    if self.CP.flags & FordFlags.CANFD:
-      ret.cruiseState.speedLimit = self.update_traffic_signals(cp_cam)
+    ret.cruiseState.speedLimit = self.update_traffic_signals(cp, cp_cam)
 
     if not self.CP.openpilotLongitudinalControl:
       ret.accFaulted = ret.accFaulted or cp_cam.vl["ACCDATA"]["CmbbDeny_B_Actl"] == 1
@@ -250,15 +249,40 @@ class CarState(CarStateBase, MadsCarState):
 
     return dat
 
-  def update_traffic_signals(self, cp_cam):
-    # TODO: Check if CAN platforms have the same signals
-    if self.CP.flags & FordFlags.CANFD:
-      self.v_limit = cp_cam.vl["Traffic_RecognitnData"]["TsrVLim1MsgTxt_D_Rq"]
-      v_limit_unit = cp_cam.vl["Traffic_RecognitnData"]["TsrVlUnitMsgTxt_D_Rq"]
+  @staticmethod
+  def _tsr_from_parser(parser, msg_name, value_key, unit_key):
+    if parser is None:
+      return 0.0
+    try:
+      msg = parser.vl.get(msg_name)
+      if not msg:
+        return 0.0
+      v_limit = msg[value_key]
+      v_limit_unit = msg[unit_key]
+    except (KeyError, AttributeError):
+      return 0.0
+    # 0 = null, 251-255 = not used / not displayed / cancelled / faulty / no limit.
+    if 0 < v_limit <= 250 and v_limit_unit in (1, 2):
+      return v_limit * (CV.MPH_TO_MS if v_limit_unit == 2 else CV.KPH_TO_MS)
+    return 0.0
 
-      speed_factor = CV.MPH_TO_MS if v_limit_unit == 2 else CV.KPH_TO_MS if v_limit_unit == 1 else 0
-
-      return self.v_limit * speed_factor if self.v_limit not in (0, 255) else 0
+  def update_traffic_signals(self, cp, cp_cam=None):
+    # IPMA broadcasts the traffic-sign recognition results. CANFD platforms
+    # expose Traffic_RecognitnData on the camera bus; non-CANFD platforms such
+    # as the Ford Edge MK2 may only send it (or IPMA_Data2 IsaVLim) on the
+    # camera or the main bus, so look at both parsers and both encodings.
+    for parser in (cp_cam, cp):
+      for msg_name, value_key, unit_key in (
+        ("Traffic_RecognitnData", "TsrVLim1MsgTxt_D_Rq", "TsrVlUnitMsgTxt_D_Rq"),
+        ("IPMA_Data2", "IsaVLim_D_Rq", "IsaVLimUnit_D_Rq"),
+        ("IPMA_Data2", "IaccVLim_D_Rq", "IaccVLimUnit_D_Rq"),
+      ):
+        limit = self._tsr_from_parser(parser, msg_name, value_key, unit_key)
+        if limit > 0:
+          self.v_limit = limit
+          return limit
+    self.v_limit = 0.0
+    return 0.0
 
   @staticmethod
   def get_can_parsers(CP, CP_SP):
@@ -345,6 +369,21 @@ class CarState(CarStateBase, MadsCarState):
       cam_messages += [
         ("Traffic_RecognitnData", 1),
         ("IPMA_Data2", 1),
+      ]
+    else:
+      # Non-CANFD Fords (e.g. Edge MK2) may broadcast the IPMA TSR messages on
+      # either the camera or the main bus. Add them to both parsers as OPTIONAL
+      # (frequency 0): a parser only marks the bus valid when every message with
+      # a non-zero frequency is received. Using frequency 1 here made the parser
+      # whose bus does not carry these messages permanently invalid, which
+      # surfaced as "CAN Error: Check Connections" while driving.
+      cam_messages += [
+        ("Traffic_RecognitnData", 0),
+        ("IPMA_Data2", 0),
+      ]
+      pt_messages += [
+        ("Traffic_RecognitnData", 0),
+        ("IPMA_Data2", 0),
       ]
 
     if CP.enableBsm and CP.flags & FordFlags.CANFD:

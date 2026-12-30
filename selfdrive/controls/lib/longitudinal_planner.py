@@ -16,6 +16,8 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V as SCC_VISION_MIN_V
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller import SmartCruiseControlVision
 
 LON_MPC_STEP = 0.2  # first step is 0.2s
 A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]
@@ -66,6 +68,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.prev_accel_clip = [ACCEL_MIN, ACCEL_MAX]
     self.output_a_target = 0.0
     self.output_should_stop = False
+    self.scc_vision = SmartCruiseControlVision()
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -111,6 +114,29 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
     v_cruise_initialized = sm['carState'].vCruise != V_CRUISE_UNSET
+
+    # Smart Cruise Control (vision): predict curve lateral acceleration ahead and
+    # apply a smooth, early speed reduction without waiting for the model's
+    # experimental-mode output to react.
+    try:
+      car_control = sm['carControl']
+      long_enabled = bool(getattr(car_control, 'enabled', False))
+      long_override = bool(getattr(getattr(car_control, 'cruiseControl', None), 'override', False))
+      self.scc_vision.update(sm, long_enabled, long_override, v_ego, sm['carState'].aEgo, v_cruise)
+    except Exception as e:
+      cloudlog.warning(f"SCC vision update failed: {type(e).__name__}: {e}")
+      self.scc_vision.reset()
+
+    if self.scc_vision.is_active:
+      # While a predicted curve is active, do not let DEC (which switches to ACC
+      # whenever a lead is detected) suppress the experimental-mode e2e slowdown.
+      if self.mode == 'acc' or not self.mlsim:
+        if sm['selfdriveState'].experimentalMode:
+          self.mode = 'blended'
+          if not self.mlsim:
+            self.mpc.mode = 'blended'
+      if self.scc_vision.v_target < v_cruise:
+        v_cruise = max(self.scc_vision.v_target, SCC_VISION_MIN_V)
 
     long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
     force_slow_decel = sm['controlsState'].forceDecel
@@ -192,6 +218,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     else:
       output_a_target = min(output_a_target_mpc, output_a_target_e2e)
       self.output_should_stop = output_should_stop_e2e or output_should_stop_mpc
+
+    if self.scc_vision.is_active:
+      output_a_target = min(output_a_target, self.scc_vision.a_target)
 
     for idx in range(2):
       accel_clip[idx] = np.clip(accel_clip[idx], self.prev_accel_clip[idx] - 0.05, self.prev_accel_clip[idx] + 0.05)

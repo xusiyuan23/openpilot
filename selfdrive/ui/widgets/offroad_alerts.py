@@ -10,6 +10,7 @@ from openpilot.system.ui.lib.wrap_text import wrap_text
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.widget import Widget
+from openpilot.bluepilot.ui.lib.i18n import tr
 
 
 class AlertColors:
@@ -143,7 +144,7 @@ class AbstractAlert(Widget, ABC):
     self.dismiss_btn_rect.y = footer_y
     rl.draw_rectangle_rounded(self.dismiss_btn_rect, 0.3, 10, AlertColors.BUTTON)
 
-    text = "Close"
+    text = tr("Close")
     text_width = measure_text_cached(font, text, AlertConstants.FONT_SIZE).x
     text_x = self.dismiss_btn_rect.x + (AlertConstants.BUTTON_SIZE[0] - text_width) // 2
     text_y = self.dismiss_btn_rect.y + (AlertConstants.BUTTON_SIZE[1] - AlertConstants.FONT_SIZE) // 2
@@ -156,7 +157,7 @@ class AbstractAlert(Widget, ABC):
       self.snooze_btn_rect.y = footer_y
       rl.draw_rectangle_rounded(self.snooze_btn_rect, 0.3, 10, AlertColors.SNOOZE_BG)
 
-      text = "Snooze Update"
+      text = tr("Snooze Update")
       text_width = measure_text_cached(font, text, AlertConstants.FONT_SIZE).x
       text_x = self.snooze_btn_rect.x + (AlertConstants.SNOOZE_BUTTON_SIZE[0] - text_width) // 2
       text_y = self.snooze_btn_rect.y + (AlertConstants.SNOOZE_BUTTON_SIZE[1] - AlertConstants.FONT_SIZE) // 2
@@ -167,7 +168,7 @@ class AbstractAlert(Widget, ABC):
       self.reboot_btn_rect.y = footer_y
       rl.draw_rectangle_rounded(self.reboot_btn_rect, 0.3, 10, AlertColors.BUTTON)
 
-      text = "Reboot and Update"
+      text = tr("Reboot and Update")
       text_width = measure_text_cached(font, text, AlertConstants.FONT_SIZE).x
       text_x = self.reboot_btn_rect.x + (AlertConstants.REBOOT_BUTTON_SIZE[0] - text_width) // 2
       text_y = self.reboot_btn_rect.y + (AlertConstants.REBOOT_BUTTON_SIZE[1] - AlertConstants.FONT_SIZE) // 2
@@ -195,7 +196,7 @@ class OffroadAlert(AbstractAlert):
       if bytes_data:
         try:
           alert_json = json.loads(bytes_data)
-          text = alert_json.get("text", "").replace("{}", alert_json.get("extra", ""))
+          text = tr(alert_json.get("text", "")).replace("{}", alert_json.get("extra", ""))
         except json.JSONDecodeError:
           text = ""
 
@@ -323,8 +324,10 @@ class UpdateAlert(AbstractAlert):
         AlertColors.TEXT,
       )
     else:
-      no_notes_text = "No release notes available."
-      text_width = rl.measure_text(no_notes_text, AlertConstants.FONT_SIZE)
+      no_notes_text = tr("No release notes available.")
+      font = gui_app.font(FontWeight.NORMAL)
+      text_width = measure_text_cached(font, no_notes_text, AlertConstants.FONT_SIZE).x
       text_x = content_rect.x + (content_rect.width - text_width) // 2
       text_y = content_rect.y + 50
-      rl.draw_text(no_notes_text, int(text_x), int(text_y), AlertConstants.FONT_SIZE, AlertColors.TEXT)
+      rl.draw_text_ex(font, no_notes_text, rl.Vector2(int(text_x), int(text_y)),
+                      AlertConstants.FONT_SIZE, 0, AlertColors.TEXT)
