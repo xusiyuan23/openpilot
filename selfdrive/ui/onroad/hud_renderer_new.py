@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -51,41 +52,42 @@ ROAD_NAME_SCALE = 1.3
 # The device clock runs in UTC; show clock, date and ETA in Beijing time.
 BEIJING_TZ = timezone(timedelta(hours=8))
 
-# Left-side QR code (replaces the left speed-limit sign in the new HUD)
-QR_URL = "http://192.168.43.6:8765/"
-QR_MATRIX = (
-  "00000000000000000000000000000",
-  "00000000000000000000000000000",
-  "00111111100010110010111111100",
-  "00100000101010011110100000100",
-  "00101110100000101100101110100",
-  "00101110101110110110101110100",
-  "00101110100100000110101110100",
-  "00100000101101110010100000100",
-  "00111111101010101010111111100",
-  "00000000000111000100000000000",
-  "00111110111101011001010101000",
-  "00100110011010101111110001000",
-  "00000111111010001101001101100",
-  "00000100000000111111010000100",
-  "00010100111110100000000011100",
-  "00100111000000000001000101000",
-  "00100111111101100100101101100",
-  "00100010010001000111100100100",
-  "00101001101001000011111110000",
-  "00000000001010110110001100000",
-  "00111111101000011110101101100",
-  "00100000100110110010001110100",
-  "00101110101010101011111111100",
-  "00101110101110000110011010100",
-  "00101110101001100011111010100",
-  "00101110101011001110111010100",
-  "00111111101111000001110111100",
-  "00000000000000000000000000000",
-  "00000000000000000000000000000",
-)
+# Left-side QR code (replaces the left speed-limit sign in the new HUD).
+# URL follows the device's current IP so it works on both WiFi LAN and c3 hotspot.
+QR_SERVICE_PORT = 8765
+QR_REFRESH_INTERVAL = 5.0  # seconds between IP checks
 
+def _device_ip() -> str | None:
+  """Return current non-loopback IPv4 address, preferring wlan0."""
+  try:
+    out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"],
+                                  timeout=1.5, text=True)
+    candidates = []
+    for line in out.splitlines():
+      parts = line.split()
+      if len(parts) >= 4 and parts[2] == "inet":
+        ip = parts[3].split("/")[0]
+        if ip and not ip.startswith("127."):
+          candidates.append((parts[1], ip))
+    for iface, ip in candidates:
+      if iface == "wlan0":
+        return ip
+    return candidates[0][1] if candidates else None
+  except Exception:
+    pass
+  return None
 
+def _qr_url() -> str | None:
+  ip = _device_ip()
+  return f"http://{ip}:{QR_SERVICE_PORT}/" if ip else None
+
+def _qr_matrix(url: str) -> tuple[str, ...]:
+  import qrcode
+  q = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,
+                    box_size=1, border=2)
+  q.add_data(url)
+  q.make(fit=True)
+  return tuple("".join("1" if c else "0" for c in row) for row in q.get_matrix())
 def _fs(size: float) -> int:
   return int(round(size * NEW_HUD_SCALE))
 
@@ -762,8 +764,21 @@ class NewHudRenderer(Widget):
                               int(round(s["map_limit"])))
 
   def _draw_qr(self, cx: float, cy: float, box: int) -> None:
-    """Draw a scannable QR code for QR_URL (left speed-sign slot)."""
-    rows = QR_MATRIX
+    """Draw a scannable QR code for this device's navd web UI (dynamic IP)."""
+    now = time.monotonic()
+    last = getattr(self, "_qr_ts", 0.0)
+    if getattr(self, "_qr_rows", None) is None or now - last >= QR_REFRESH_INTERVAL:
+      url = _qr_url()
+      if url and url != getattr(self, "_qr_url", None):
+        try:
+          self._qr_rows = _qr_matrix(url)
+          self._qr_url = url
+        except Exception as e:
+          cloudlog.debug(f"new HUD QR generation failed: {e}")
+      self._qr_ts = now
+    rows = getattr(self, "_qr_rows", None)
+    if not rows:
+      return
     n = len(rows)
     module = box / float(n)
     left = cx - box / 2.0
